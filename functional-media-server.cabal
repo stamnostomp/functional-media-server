@@ -119,6 +119,11 @@ library
                       FMS.Modules.Requests.Routes
                       FMS.Modules.Requests.Push
                       FMS.Modules.Requests.Janitor
+                      FMS.Modules.Torrents
+                      FMS.Modules.Torrents.Types
+                      FMS.Modules.Torrents.Client
+                      FMS.Modules.Torrents.Monad
+                      FMS.Modules.Torrents.Routes
                       FMS.Modules.Trackers
                       FMS.Modules.Trackers.Types
                       FMS.Modules.Trackers.Persistence

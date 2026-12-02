@@ -16,9 +16,11 @@ import qualified Data.ByteString.Lazy.Char8 as LBSC
 import Data.Aeson (Value (..), object, (.=))
 import Data.ByteString.Builder (toLazyByteString)
 import Network.Wai (defaultRequest, queryString)
+import qualified Network.Wai as Wai
 import Network.Wai.Internal (Response (..))
+import Data.IORef (atomicModifyIORef', newIORef)
 import qualified Data.HashMap.Strict as HM
-import Data.List (isInfixOf, isPrefixOf, isSuffixOf, sort)
+import Data.List (isInfixOf, isPrefixOf, isSuffixOf, sort, sortOn)
 import Data.Maybe (fromMaybe, isNothing, listToMaybe)
 import qualified Data.Set as Set
 import Data.SafeCopy (safeGet, safePut)
@@ -70,7 +72,7 @@ import FMS.Core.Types.ServerConfig
   , saveServerConfig
   )
 import FMS.Core.Types.User (User(..), checkPasswordPolicy, toInternalJSON)
-import FMS.Modules.Auth.Monad (canAccessFolder, hashPassword, verifyPassword)
+import FMS.Modules.Auth.Monad (MonadAuth (..), canAccessFolder, hashPassword, initAuthState, verifyPassword)
 import FMS.Modules.Auth.Routes (PermissionsRequest (..), PolicyPatch (..), applyPolicyPatch)
 import FMS.Modules.Auth.State (loadUsers, saveUsers)
 import FMS.Modules.Library.Monad (libraryAcidKey, scanProgressData, withScanLock)
@@ -117,11 +119,15 @@ import FMS.Modules.Requests.Monad (MonadRequests (..), loadRequestSettingsIntoSt
 import Data.Aeson.Types (parseEither)
 import FMS.Modules.Requests.Persistence (requestFromPersist, requestToPersist)
 import FMS.Modules.Requests.Routes (CreateRequest (..), attachLiveProgress, fetchTorrentStatuses, markImported, requestsRoutes)
+import FMS.Modules.Torrents (torrentsModule)
+import FMS.Modules.Torrents.Client (libtorrentVersionBody, parseTorrents, pauseTorrentBody, reannounceTorrentBody, removeTorrentBody, resumeTorrentBody, torrentsStatusBody, torrentsStatusKeys)
+import FMS.Modules.Torrents.Routes (torrentsRoutes)
+import FMS.Modules.Torrents.Types (ConnectionStatus (..), Torrent (..))
 import FMS.Modules.Requests.Types (Request (..), RequestSettings (..), RequestStatus (..), SettingsPatch (..), duplicateOf, effectiveAutoApproveGb, emptySettingsPatch, isActiveStatus, mergeSettings, normalizeTitle, settingsFromConfig, settingsPublicJson)
 import FMS.Modules.Trackers.Torznab (decompressBody, jackettSearchUrl, parseTorznabResults)
 import qualified Codec.Compression.GZip as GZip
 import qualified Codec.Compression.Zlib as Zlib
-import Network.HTTP.Types (hContentEncoding)
+import Network.HTTP.Types (hContentEncoding, statusCode)
 import FMS.Modules.Trackers.Types (Release (..), dedupeReleases, sortReleasesBySeeders, Tracker (..), trackerPublicJson)
 import FMS.Modules.Indexers.Types
   ( Indexer (..)
@@ -4430,6 +4436,160 @@ main = do
     , fmap (routePattern . fst) (firstMatch requestsRoutes "GET" ["Requests", "abc123"]) ]
     [ Just [Lit "Requests", Lit "Settings"], Just [Lit "Requests", Lit "Settings"]
     , Just [Lit "Requests", Lit "Settings", Lit "Test"], Just [Lit "Requests", Capture "id"] ]
+  -- Torrents module (backend-owned Deluge API, /Torrents): pure client +
+  -- route-ordering unit tests, then in-process handler tests with no
+  -- deluge running (graceful error paths).
+  let torrSample = LBSC.pack (unwords
+        [ "{\"aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111\":"
+        , "{\"name\":\"Full Torrent\",\"state\":\"Seeding\",\"progress\":100.0,"
+        , "\"download_payload_rate\":0,\"upload_payload_rate\":2048,"
+        , "\"num_seeds\":7,\"num_peers\":3,\"total_size\":1073741824,"
+        , "\"total_downloaded\":1073741824,\"eta\":0,\"ratio\":1.5,\"save_path\":\"/dl\"},"
+        , "\"bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222\":{\"name\":\"Sparse\"}}"
+        ])
+      tFull = Torrent
+        { torrentId = "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111"
+        , torrentName = "Full Torrent", torrentState = "Seeding"
+        , torrentProgress = 100, torrentDownloadRate = 0, torrentUploadRate = 2048
+        , torrentSeeds = 7, torrentPeers = 3, torrentTotalSize = 1073741824
+        , torrentDownloaded = 1073741824, torrentEta = 0, torrentRatio = 1.5
+        , torrentSavePath = "/dl" }
+      tSparse = Torrent
+        { torrentId = "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222"
+        , torrentName = "Sparse", torrentState = ""
+        , torrentProgress = 0, torrentDownloadRate = 0, torrentUploadRate = 0
+        , torrentSeeds = 0, torrentPeers = 0, torrentTotalSize = 0
+        , torrentDownloaded = 0, torrentEta = 0, torrentRatio = 0
+        , torrentSavePath = "" }
+      parsedT = case Aeson.decode torrSample of
+        Just v  -> sortOn torrentId (parseTorrents v)
+        Nothing -> []
+  check "parseTorrents: result object -> Torrents; missing keys default to 0/\"\""
+    parsedT (sortOn torrentId [tFull, tSparse])
+  check "parseTorrents: non-object result -> []"
+    (parseTorrents (Aeson.String "nope")) []
+  let encKeys = BSC.unpack (LBS.toStrict (Aeson.encode (torrentsStatusBody 4)))
+      pinnedParams = "\"params\":[{},[\"name\",\"state\",\"progress\",\"download_payload_rate\",\"upload_payload_rate\",\"num_seeds\",\"num_peers\",\"total_size\",\"total_downloaded\",\"eta\",\"save_path\",\"ratio\"]]"
+  check "torrentsStatusBody: core.get_torrents_status with exactly the pinned keys + id"
+    [ "\"method\":\"core.get_torrents_status\"" `isInfixOf` encKeys
+    , pinnedParams `isInfixOf` encKeys
+    , "\"id\":4" `isInfixOf` encKeys ]
+    [ True, True, True ]
+  check "torrentsStatusKeys: the pinned key list"
+    torrentsStatusKeys
+    [ "name", "state", "progress", "download_payload_rate", "upload_payload_rate"
+    , "num_seeds", "num_peers", "total_size", "total_downloaded", "eta"
+    , "save_path", "ratio" ]
+  let encOf v = BSC.unpack (LBS.toStrict (Aeson.encode v))
+      methodIs m v = ("\"method\":\"" ++ m ++ "\"") `isInfixOf` encOf v
+  check "pause/resume/reannounce/remove/version bodies: methods + params"
+    [ methodIs "core.pause_torrent" (pauseTorrentBody "h1" 4)
+    , "\"params\":[[\"h1\"]]" `isInfixOf` encOf (pauseTorrentBody "h1" 4)
+    , methodIs "core.resume_torrent" (resumeTorrentBody "h1" 4)
+    , "\"params\":[[\"h1\"]]" `isInfixOf` encOf (resumeTorrentBody "h1" 4)
+    , methodIs "core.force_reannounce" (reannounceTorrentBody "h1" 4)
+    , methodIs "core.remove_torrent" (removeTorrentBody "h1" True 4)
+    , "\"params\":[\"h1\",true]" `isInfixOf` encOf (removeTorrentBody "h1" True 4)
+    , "\"params\":[\"h1\",false]" `isInfixOf` encOf (removeTorrentBody "h1" False 4)
+    , methodIs "core.get_libtorrent_version" (libtorrentVersionBody 5) ]
+    (replicate 9 True)
+  check "torrentsRoutes: literal Status route beats the :id capture (first-match-wins)"
+    [ fmap (routePattern . fst) (firstMatch torrentsRoutes "GET" ["Torrents", "Status"])
+    , fmap (routePattern . fst) (firstMatch torrentsRoutes "GET" ["Torrents", "abc123"])
+    , fmap (routePattern . fst) (firstMatch torrentsRoutes "POST" ["Torrents", "abc123", "Pause"])
+    , fmap (routePattern . fst) (firstMatch torrentsRoutes "DELETE" ["Torrents", "abc123"]) ]
+    [ Just [Lit "Torrents", Lit "Status"], Just [Lit "Torrents", Capture "id"]
+    , Just [Lit "Torrents", Capture "id", Lit "Pause"], Just [Lit "Torrents", Capture "id"] ]
+  check "torrentsModule: name" (moduleName torrentsModule) "torrents"
+  check "torrentsModule: route count" (length (moduleRoutes torrentsModule)) 9
+  check "Torrent ToJSON: PascalCase keys"
+    [ fieldOf "Id" (Aeson.toJSON tFull), fieldOf "Name" (Aeson.toJSON tFull)
+    , fieldOf "State" (Aeson.toJSON tFull), fieldOf "Progress" (Aeson.toJSON tFull)
+    , fieldOf "DownloadRate" (Aeson.toJSON tFull), fieldOf "Seeds" (Aeson.toJSON tFull)
+    , fieldOf "SavePath" (Aeson.toJSON tFull) ]
+    [ Just (Aeson.String "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111")
+    , Just (Aeson.String "Full Torrent"), Just (Aeson.String "Seeding")
+    , Just (Aeson.Number 100), Just (Aeson.Number 0), Just (Aeson.Number 7)
+    , Just (Aeson.String "/dl") ]
+  check "Torrent JSON roundtrip" [ Aeson.decode (Aeson.encode tFull) == Just tFull ] [ True ]
+  let csJ = Aeson.toJSON (ConnectionStatus True False (Just "e") (Just "2.0.4.0"))
+  check "ConnectionStatus ToJSON: PascalCase Ok/Connected/Error/Version"
+    [ fieldOf "Ok" csJ, fieldOf "Connected" csJ, fieldOf "Error" csJ, fieldOf "Version" csJ ]
+    [ Just (Aeson.Bool True), Just (Aeson.Bool False)
+    , Just (Aeson.String "e"), Just (Aeson.String "2.0.4.0") ]
+  -- in-process handler tests: effective settings point at a closed port,
+  -- so every deluge call fails fast (connection refused) -- the graceful
+  -- error paths. Auth state bootstrapped so the admin mutations can pass
+  -- requireAdmin with the admin API key.
+  let tdir = "/tmp/fms-torrents-state"
+  resetDir tdir
+  let cfgT = cfg27 { configStateDir = tdir
+                   , configDelugeUrl = "http://127.0.0.1:1/json"
+                   , configDelugePassword = "pw", configDownloadDir = tdir </> "dl" }
+  envT <- newAppEnv cfgT
+  _ <- runApp envT (initAuthState >> loadRequestSettingsIntoState)
+  rUsers <- runApp envT listUsers
+  let adminKey = either (const "") (maybe "" id . listToMaybe . concatMap apiKeys) rUsers
+      adminReqBase = defaultRequest
+        { queryString = [("api_key", Just (BSC.pack (T.unpack adminKey)))] }
+      -- a request body that streams one chunk then EOF (strictRequestBody
+      -- loops on getRequestBodyChunk until an empty chunk)
+      withBody :: BSC.ByteString -> Wai.Request -> IO Wai.Request
+      withBody body req = do
+        ref <- newIORef [body]
+        pure (Wai.setRequestBodyChunks (atomicModifyIORef' ref (\bs -> case bs of (b : rest) -> (rest, b); [] -> ([], ""))) req)
+      runRoute rtMeth rtSegs rq = case firstMatch torrentsRoutes rtMeth rtSegs of
+        Just (rt, caps2) -> runApp envT (routeHandler rt caps2 rq)
+        Nothing        -> pure (Left (NotFound "no route"))
+      respStatus :: Either AppError Response -> Int
+      respStatus (Left e) = statusForError e
+      respStatus (Right (ResponseBuilder st _ _)) = statusCode st
+      respStatus (Right _) = 0
+      respBodyT :: Either AppError Response -> BSC.ByteString
+      respBodyT (Right (ResponseBuilder _ _ b)) = LBS.toStrict (toLazyByteString b)
+      respBodyT _ = ""
+  reqList <- withBody "" adminReqBase
+  rList <- runRoute "GET" ["Torrents"] reqList
+  check "GET /Torrents with deluge down -> 200" (respStatus rList) 200
+  check "GET /Torrents body: Torrents array + TotalRecordCount + DownloaderError string (graceful)"
+    [ "\"Torrents\":[]" `BSC.isInfixOf` respBodyT rList
+    , "\"TotalRecordCount\":0" `BSC.isInfixOf` respBodyT rList
+    , "\"DownloaderError\":\"" `BSC.isInfixOf` respBodyT rList ]
+    [True, True, True]
+  reqStat <- withBody "" adminReqBase
+  rStatus <- runRoute "GET" ["Torrents", "Status"] reqStat
+  check "GET /Torrents/Status with deluge down -> 200" (respStatus rStatus) 200
+  check "GET /Torrents/Status body: Ok=false Connected=false Error present Version null"
+    [ "\"Ok\":false" `BSC.isInfixOf` respBodyT rStatus
+    , "\"Connected\":false" `BSC.isInfixOf` respBodyT rStatus
+    , "\"Error\":\"" `BSC.isInfixOf` respBodyT rStatus
+    , "\"Version\":null" `BSC.isInfixOf` respBodyT rStatus ]
+    [True, True, True, True]
+  reqGet <- withBody "" adminReqBase
+  rGet404 <- runRoute "GET" ["Torrents", "deadbeef"] reqGet
+  check "GET /Torrents/:id with deluge down -> 404" (respStatus rGet404) 404
+  reqNoAuth <- withBody "{\"Magnet\":\"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567\"}" defaultRequest
+  rNoAuth <- runRoute "POST" ["Torrents"] reqNoAuth
+  check "POST /Torrents without an admin credential -> 403 (requireAdmin)"
+    (respStatus rNoAuth) 403
+  reqBad <- withBody (BSC.pack "not json") adminReqBase
+  rBad <- runRoute "POST" ["Torrents"] reqBad
+  check "POST /Torrents with invalid JSON body -> 400" (respStatus rBad) 400
+  reqEmpty <- withBody (BSC.pack "{}") adminReqBase
+  rEmpty <- runRoute "POST" ["Torrents"] reqEmpty
+  check "POST /Torrents with neither Magnet nor DownloadUrl -> 400" (respStatus rEmpty) 400
+  reqAdd <- withBody (BSC.pack "{\"Magnet\":\"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567\"}") adminReqBase
+  rAdd <- runRoute "POST" ["Torrents"] reqAdd
+  check "POST /Torrents with a valid magnet but deluge down -> 503"
+    (respStatus rAdd) 503
+  reqPause <- withBody "" adminReqBase
+  rPause <- runRoute "POST" ["Torrents", "deadbeef", "Pause"] reqPause
+  check "POST /Torrents/:id/Pause with deluge down + unknown id -> 404"
+    (respStatus rPause) 404
+  reqDel <- withBody "" (adminReqBase { queryString = [("api_key", Just (BSC.pack (T.unpack adminKey))), ("removeData", Just "true")] })
+  rDel <- runRoute "DELETE" ["Torrents", "deadbeef"] reqDel
+  check "DELETE /Torrents/:id?removeData=true with deluge down + unknown id -> 404"
+    (respStatus rDel) 404
   -- m27 dashboard markers
   let m27Markers =
         [ "Download client", "id='dlsec'", "id='dlcfg'", "id='dlstatus'"

@@ -29,6 +29,9 @@ module FMS.Modules.Requests.Push
   , pushRequest
   , delugeLoginTest
   , parseProxiedPath
+  , postJson
+  , rpcResult
+  , rpcResultOk
   ) where
 
 import Control.Exception (SomeException, try)

@@ -47,6 +47,7 @@ import FMS.Modules.Plugins (pluginsModule)
 import FMS.Modules.AnnounceTrackers (announceTrackersModule, startAnnounceTrackerRefresher)
 import FMS.Modules.Indexers (indexersModule)
 import FMS.Modules.Requests (requestsModule)
+import FMS.Modules.Torrents (torrentsModule)
 import FMS.Modules.Trackers (trackersModule)
 import FMS.Modules.Images (imagesModule)
 import FMS.Modules.Library (libraryModule)
@@ -93,6 +94,7 @@ modules =
   , trackersModule
   , indexersModule
   , announceTrackersModule   -- m62: public announce-tracker list (24h refresh)
+  , torrentsModule           -- backend-owned Deluge connection (/Torrents)
   , webhooksModule
   , webModule, apiDocsModule
   ]

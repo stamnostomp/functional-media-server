@@ -120,7 +120,7 @@ import Data.Aeson.Types (parseEither)
 import FMS.Modules.Requests.Persistence (requestFromPersist, requestToPersist)
 import FMS.Modules.Requests.Routes (CreateRequest (..), attachLiveProgress, fetchTorrentStatuses, markImported, requestsRoutes)
 import FMS.Modules.Torrents (torrentsModule)
-import FMS.Modules.Torrents.Client (libtorrentVersionBody, parseTorrents, pauseTorrentBody, reannounceTorrentBody, removeTorrentBody, resumeTorrentBody, torrentsStatusBody, torrentsStatusKeys)
+import FMS.Modules.Torrents.Client (libtorrentVersionBody, parseTorrents, pauseTorrentBody, reannounceTorrentBody, removeTorrentBody, resumeTorrentBody, rpcVoidOk, torrentsStatusBody, torrentsStatusKeys)
 import FMS.Modules.Torrents.Routes (torrentsRoutes)
 import FMS.Modules.Torrents.Types (ConnectionStatus (..), Torrent (..))
 import FMS.Modules.Requests.Types (Request (..), RequestSettings (..), RequestStatus (..), SettingsPatch (..), duplicateOf, effectiveAutoApproveGb, emptySettingsPatch, isActiveStatus, mergeSettings, normalizeTitle, settingsFromConfig, settingsPublicJson)
@@ -4502,6 +4502,17 @@ main = do
     , "\"params\":[\"h1\",false]" `isInfixOf` encOf (removeTorrentBody "h1" False 4)
     , methodIs "core.get_libtorrent_version" (libtorrentVersionBody 5) ]
     (replicate 9 True)
+  -- void ops (pause/resume/reannounce/remove) return null on success, so
+  -- rpcVoidOk must accept a present-but-null result and reject errors
+  check "rpcVoidOk: null result + null error is success (void core.* ops)"
+    (rpcVoidOk (LBS.fromStrict (BSC.pack "{\"result\":null,\"error\":null,\"id\":4}")))
+    (Right ())
+  check "rpcVoidOk: non-null error is a failure"
+    (rpcVoidOk (LBS.fromStrict (BSC.pack "{\"result\":null,\"error\":\"boom\",\"id\":4}")))
+    (Left "boom")
+  check "rpcVoidOk: missing result key is a failure"
+    (rpcVoidOk (LBS.fromStrict (BSC.pack "{\"error\":null,\"id\":4}")))
+    (Left "deluge rpc returned no result")
   check "torrentsRoutes: literal Status route beats the :id capture (first-match-wins)"
     [ fmap (routePattern . fst) (firstMatch torrentsRoutes "GET" ["Torrents", "Status"])
     , fmap (routePattern . fst) (firstMatch torrentsRoutes "GET" ["Torrents", "abc123"])

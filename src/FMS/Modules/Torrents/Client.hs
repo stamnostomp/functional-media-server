@@ -6,6 +6,7 @@ module FMS.Modules.Torrents.Client
   , resumeTorrentBody
   , reannounceTorrentBody
   , removeTorrentBody
+  , rpcVoidOk
   , libtorrentVersionBody
   , listTorrentsIO
   , connectionStatusIO
@@ -194,6 +195,34 @@ sessionOp manager delugeUrl cookie body = do
       | rpcResultOk (rpcResult rbody) -> pure (Right (fromMaybe Aeson.Null (rpcResult rbody)))
       | otherwise -> pure (Left "deluge rpc returned no result")
 
+-- | Pure: a JSON-RPC response is OK for a VOID op when it carries a
+-- "result" key — even @null@: deluge returns @null@ on success for
+-- core.pause_torrent / core.resume_torrent / core.force_reannounce /
+-- core.remove_torrent (rpcResultOk alone would reject those as
+-- failures). A non-null "error" is always a failure.
+rpcVoidOk :: LBS.ByteString -> Either String ()
+rpcVoidOk b =
+  case Aeson.decode b of
+    Just (Aeson.Object o) ->
+      let mErr = KeyMap.lookup (Key.fromText "error") o
+          hasRes = case KeyMap.lookup (Key.fromText "result") o of
+            Just _  -> True
+            Nothing -> False
+      in case mErr of
+           Just (Aeson.String e) -> Left (T.unpack e)
+           Just Aeson.Null       -> if hasRes then Right () else Left "deluge rpc returned no result"
+           Just _                -> Left "deluge rpc error"
+           Nothing               -> if hasRes then Right () else Left "deluge rpc returned no result"
+    _ -> Left "deluge rpc returned no result"
+
+-- | Like 'sessionOp' but for void ops whose success result is null.
+sessionOpVoid :: Manager -> Text -> Maybe Text -> Value -> IO (Either String ())
+sessionOpVoid manager delugeUrl cookie body = do
+  er <- postJson manager delugeUrl cookie body
+  case er of
+    Left err -> pure (Left err)
+    Right (rbody, _) -> pure (rpcVoidOk rbody)
+
 -- | GET raw bytes with a 10s timeout (local copy of the push-path fetch;
 -- only 'postJson'/'rpcResult'/'rpcResultOk' are newly exported there).
 fetchBytesLocal :: Text -> IO (Either String BS.ByteString)
@@ -297,15 +326,14 @@ addFromUrlIO delugeUrl delugePassword downloadDir trackers url mName = do
             Right _                 -> Left "deluge add_torrent_file returned no hash"
             Left err                -> Left err
 
--- | Shared shape for the single-id mutations.
+-- | Shared shape for the single-id mutations (void core.* ops: null
+-- result on success, so go through 'sessionOpVoid').
 simpleOpIO :: (Text -> Int -> Value) -> Text -> Text -> Text -> IO (Either String ())
 simpleOpIO body delugeUrl delugePassword tid = do
   esess <- openSession delugeUrl delugePassword
   case esess of
     Left err -> pure (Left err)
-    Right (manager, cookie) -> sessionOp manager delugeUrl cookie (body tid 4) >>= \case
-      Right _  -> pure (Right ())
-      Left err -> pure (Left err)
+    Right (manager, cookie) -> sessionOpVoid manager delugeUrl cookie (body tid 4)
 
 pauseTorrentIO :: Text -> Text -> Text -> IO (Either String ())
 pauseTorrentIO = simpleOpIO pauseTorrentBody
@@ -321,6 +349,4 @@ removeTorrentIO delugeUrl delugePassword tid removeData = do
   esess <- openSession delugeUrl delugePassword
   case esess of
     Left err -> pure (Left err)
-    Right (manager, cookie) -> sessionOp manager delugeUrl cookie (removeTorrentBody tid removeData 4) >>= \case
-      Right _  -> pure (Right ())
-      Left err -> pure (Left err)
+    Right (manager, cookie) -> sessionOpVoid manager delugeUrl cookie (removeTorrentBody tid removeData 4)

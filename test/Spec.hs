@@ -4631,6 +4631,24 @@ main = do
   rUnk <- runReqPost reqUnk
   check "POST /Requests without Seeders field -> 201 (unknown seeders allowed)"
     (respStatus rUnk) 201
+  -- m101: DELETE /Requests/:id works in ANY status (owner or admin), so
+  -- leftovers like Failed can be cleaned up and re-requested
+  let runReqDel rid rq = case firstMatch requestsRoutes "DELETE" ["Requests", rid] of
+        Just (rt, caps2) -> runApp envT (routeHandler rt caps2 rq)
+        Nothing          -> pure (Left (NotFound "no route"))
+  _ <- runApp envT (insertRequest ((mkReq "Active Movie" Pending) { reqId = "rDelActive" }))
+  reqDelAct <- withBody "" adminReqBase
+  rDelAct <- runReqDel "rDelActive" reqDelAct
+  check "DELETE /Requests/:id on an active (Pending) request -> 204"
+    (respStatus rDelAct) 204
+  _ <- runApp envT (insertRequest ((mkReq "Failed Movie" Failed) { reqId = "rDelFailed", reqError = Just "torrent removed with data" }))
+  reqDelFailed <- withBody "" adminReqBase
+  rDelFailed <- runReqDel "rDelFailed" reqDelFailed
+  check "DELETE /Requests/:id on a Failed request -> 204 (m101: any status deletable)"
+    (respStatus rDelFailed) 204
+  reqDelUnk <- withBody "" adminReqBase
+  rDelUnk <- runReqDel "no-such-request-id" reqDelUnk
+  check "DELETE /Requests/:id unknown id -> 404" (respStatus rDelUnk) 404
   -- m100: removing a torrent WITH its data fails its active requests.
   -- POST Remove with deluge down + unknown id still -> 404 (graceful path
   -- unchanged); the request matching is covered by the pure helper.

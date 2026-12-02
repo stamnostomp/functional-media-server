@@ -43,7 +43,7 @@ import FMS.Modules.Metadata.Api.Types (TmdbResult (..), cleanTitleForProvider, p
 import FMS.Modules.Requests.Monad (MonadRequests (..), getRequestSettings, newRequestId, updateRequestSettings)
 import FMS.Modules.AnnounceTrackers (currentAnnounceTrackers)
 import FMS.Modules.Requests.Push (autoApproveSize, delugeLoginTest, delugeTorrentStatusesRich, importComplete, matchTorrentName, matchesDownloadAny, matchesRequestDownload, matchesTorrentTitle, parseProxiedPath, pushRequest)
-import FMS.Modules.Requests.Types (Request (..), RequestSettings (..), RequestStatus (..), SettingsPatch (..), duplicateOf, effectiveAutoApproveGb, isActiveStatus, mergeSettings, settingsPublicJson)
+import FMS.Modules.Requests.Types (Request (..), RequestSettings (..), RequestStatus (..), SettingsPatch (..), duplicateOf, effectiveAutoApproveGb, mergeSettings, settingsPublicJson)
 
 jsonCT :: ResponseHeaders
 jsonCT = [("Content-Type", "application/json")]
@@ -499,9 +499,10 @@ transitionHandler target captures req = do
               pure (jsonResponse r'')
             Nothing -> throwError (NotFound ("no request with id " <> rid))
 
--- | @DELETE /Requests/:id@ — owner or admin; only while the request is
--- still active (Pending/Approved/Downloading), else 400. 204 on success,
--- 404 unknown.
+-- | @DELETE /Requests/:id@ — owner or admin; works for requests in ANY
+-- status (m101: leftovers like Failed can be cleaned up and re-requested —
+-- duplicateOf only blocks ACTIVE duplicates). 204 on success, 403 owner/admin
+-- check, 404 unknown.
 deleteRequestHandler :: [(Text, Text)] -> Wai.Request -> AppM Response
 deleteRequestHandler captures req = do
   rid <- captureId captures
@@ -514,11 +515,8 @@ deleteRequestHandler captures req = do
         Just u | not (isAdmin u) && userId u /= reqUserId r ->
           throwError (Forbidden "not your request")
         _ -> pure ()
-      if not (isActiveStatus (reqStatus r))
-        then throwError (BadRequest "only active requests can be cancelled")
-        else do
-          _ <- deleteRequest rid
-          pure (responseLBS status204 [] "")
+      _ <- deleteRequest rid
+      pure (responseLBS status204 [] "")
 
 -- Internals -----------------------------------------------------------------
 

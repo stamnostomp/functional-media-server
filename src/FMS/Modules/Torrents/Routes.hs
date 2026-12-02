@@ -1,11 +1,13 @@
 module FMS.Modules.Torrents.Routes
   ( torrentsRoutes
+  , requestsToFailOnRemove
   ) where
 
 import Control.Monad.Except (throwError)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson (FromJSON (..), eitherDecode, encode, object, withObject, (.:?), (.!=), (.=))
 import qualified Data.ByteString.Lazy as LBS
+import Data.Maybe (listToMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Network.HTTP.Types (ResponseHeaders, status201, status204)
@@ -16,6 +18,9 @@ import FMS.Core.Module (Route, Segment (..), delete, get, jsonResponse, post)
 import FMS.Core.Monad (AppError (..), AppM)
 import FMS.Core.Query (queryParams)
 import FMS.Modules.Auth.Monad (requireAdmin)
+import FMS.Modules.Requests.Monad (MonadRequests (..))
+import FMS.Modules.Requests.Push (btihFromMagnet, matchesTorrentTitle)
+import FMS.Modules.Requests.Types (Request (..), isActiveStatus)
 import FMS.Modules.Torrents.Monad (MonadTorrents (..))
 import FMS.Modules.Torrents.Types (ConnectionStatus (..), Torrent (..))
 
@@ -133,7 +138,9 @@ actionHandler op captures req = do
   opOrError op tid (pure (jsonResponse (object ["Ok" .= True])))
 
 -- | @POST /Torrents/:id/Remove@ (admin only) with optional body
--- @{"RemoveData": bool}@ (default false) -> 200 @{"Ok": true}@.
+-- @{"RemoveData": bool}@ (default false) -> 200 @{"Ok": true,
+-- "RequestsUpdated": n}@. m100: when removing WITH data, the active
+-- requests whose torrent was the removed one are marked Failed.
 removeHandler :: [(Text, Text)] -> Wai.Request -> AppM Response
 removeHandler captures req = do
   _ <- requireAdmin req
@@ -144,17 +151,32 @@ removeHandler captures req = do
     else case eitherDecode body of
       Left err -> throwError (BadRequest ("invalid JSON body: " <> T.pack err))
       Right (r :: RemoveTorrentRequest) -> pure (rtrRemoveData r)
-  opOrError (\i -> removeTorrent i removeData) tid (pure (jsonResponse (object ["Ok" .= True])))
+  mName <- torrentNameBeforeRemove tid removeData
+  e <- removeTorrent tid removeData
+  case e of
+    Right () -> do
+      n <- if removeData
+        then failRequestsForRemovedTorrent tid mName
+        else pure 0
+      pure (jsonResponse (object ["Ok" .= True, "RequestsUpdated" .= n]))
+    Left err -> torrentError tid err
 
 -- | @DELETE /Torrents/:id?removeData=true@ (admin only) -> 204.
+-- m100: like the POST Remove route, removing WITH data fails the active
+-- requests whose torrent was the removed one.
 deleteTorrentHandler :: [(Text, Text)] -> Wai.Request -> AppM Response
 deleteTorrentHandler captures req = do
   _ <- requireAdmin req
   tid <- captureId captures
   let removeData = lookup "removedata" (queryParams (queryString req)) == Just "true"
+  mName <- torrentNameBeforeRemove tid removeData
   e <- removeTorrent tid removeData
   case e of
-    Right () -> pure (responseLBS status204 [] "")
+    Right () -> do
+      _ <- if removeData
+        then failRequestsForRemovedTorrent tid mName
+        else pure 0
+      pure (responseLBS status204 [] "")
     Left err -> torrentError tid err
 
 -- Internals -----------------------------------------------------------------
@@ -180,3 +202,46 @@ captureId captures =
   case lookup "id" captures of
     Just i  -> pure i
     Nothing -> throwError (BadRequest "missing id capture")
+
+-- m100 internals ------------------------------------------------------------
+
+-- | m100: the live name of the torrent with this id, captured from
+-- 'listTorrents' BEFORE the removal (only needed when removing with
+-- data). 'Nothing' when not removing data, the downloader is
+-- unreachable, or the id is unknown.
+torrentNameBeforeRemove :: Text -> Bool -> AppM (Maybe Text)
+torrentNameBeforeRemove _ False = pure Nothing
+torrentNameBeforeRemove tid True = do
+  ls <- listTorrents
+  pure (listToMaybe [ torrentName t
+                    | t <- either (const []) id ls, torrentId t == tid ])
+
+-- | m100: after a SUCCESSFUL remove WITH data, mark the active requests
+-- whose torrent was the removed one as Failed. Returns how many were
+-- failed.
+failRequestsForRemovedTorrent :: Text -> Maybe Text -> AppM Int
+failRequestsForRemovedTorrent tid mName = do
+  reqs <- listRequests
+  let ids = requestsToFailOnRemove tid mName reqs
+  _ <- mapM (\rid -> setRequestFailed rid "torrent removed from downloader (data deleted)") ids
+  pure (length ids)
+
+-- | m100: pure - the ids of the active requests that belong to the
+-- removed torrent. Matched by info hash (request magnet btih == removed
+-- id) or by torrent name ('matchesTorrentTitle' on title/source
+-- release). Total: unknown hashes, missing magnets and missing names
+-- simply do not match.
+requestsToFailOnRemove :: Text -> Maybe Text -> [Request] -> [Text]
+requestsToFailOnRemove removedHash mName reqs =
+  [ reqId r
+  | r <- reqs
+  , isActiveStatus (reqStatus r)
+  , hashMatch r || nameMatch r ]
+  where
+    removedLower = T.toLower removedHash
+    hashMatch r = case reqMagnet r >>= btihFromMagnet of
+      Just h  -> h == removedLower
+      Nothing -> False
+    nameMatch r = case mName of
+      Just name -> matchesTorrentTitle (reqTitle r) (reqSourceRelease r) name
+      Nothing   -> False

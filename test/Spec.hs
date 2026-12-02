@@ -121,7 +121,7 @@ import FMS.Modules.Requests.Persistence (requestFromPersist, requestToPersist)
 import FMS.Modules.Requests.Routes (CreateRequest (..), attachLiveProgress, fetchTorrentStatuses, markImported, requestsRoutes)
 import FMS.Modules.Torrents (torrentsModule)
 import FMS.Modules.Torrents.Client (libtorrentVersionBody, parseTorrents, pauseTorrentBody, reannounceTorrentBody, removeTorrentBody, resumeTorrentBody, rpcVoidOk, torrentsStatusBody, torrentsStatusKeys)
-import FMS.Modules.Torrents.Routes (torrentsRoutes)
+import FMS.Modules.Torrents.Routes (requestsToFailOnRemove, torrentsRoutes)
 import FMS.Modules.Torrents.Types (ConnectionStatus (..), Torrent (..))
 import FMS.Modules.Requests.Types (Request (..), RequestSettings (..), RequestStatus (..), SettingsPatch (..), duplicateOf, effectiveAutoApproveGb, emptySettingsPatch, isActiveStatus, mergeSettings, normalizeTitle, settingsFromConfig, settingsPublicJson)
 import FMS.Modules.Trackers.Torznab (decompressBody, jackettSearchUrl, parseTorznabResults)
@@ -4610,6 +4610,54 @@ main = do
   rDel <- runRoute "DELETE" ["Torrents", "deadbeef"] reqDel
   check "DELETE /Torrents/:id?removeData=true with deluge down + unknown id -> 404"
     (respStatus rDel) 404
+  -- m99: POST /Requests rejects a release with 0 seeders; seeded or unknown
+  -- seeders are still accepted
+  _ <- runApp envT loadRequestsIntoState
+  let runReqPost rq = case firstMatch requestsRoutes "POST" ["Requests"] of
+        Just (rt, caps2) -> runApp envT (routeHandler rt caps2 rq)
+        Nothing          -> pure (Left (NotFound "no route"))
+  reqZero <- withBody (BSC.pack "{\"Title\":\"Zero Seeders Movie\",\"Seeders\":0}") adminReqBase
+  rZero <- runReqPost reqZero
+  check "POST /Requests with Seeders:0 -> 400 (0-seeder release rejected)"
+    (respStatus rZero) 400
+  -- the handler short-circuits with Left (BadRequest msg); the JSON error
+  -- body is added by the router, so assert on the AppError message itself
+  check "POST /Requests with Seeders:0 error message names 0 seeders"
+    True ("0 seeders" `T.isInfixOf` either errorMessage (const "") rZero)
+  reqSeeded <- withBody (BSC.pack "{\"Title\":\"Seeded Movie\",\"Seeders\":5,\"Magnet\":\"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567\"}") adminReqBase
+  rSeeded <- runReqPost reqSeeded
+  check "POST /Requests with Seeders:5 -> 201" (respStatus rSeeded) 201
+  reqUnk <- withBody (BSC.pack "{\"Title\":\"Unknown Seeders Movie\"}") adminReqBase
+  rUnk <- runReqPost reqUnk
+  check "POST /Requests without Seeders field -> 201 (unknown seeders allowed)"
+    (respStatus rUnk) 201
+  -- m100: removing a torrent WITH its data fails its active requests.
+  -- POST Remove with deluge down + unknown id still -> 404 (graceful path
+  -- unchanged); the request matching is covered by the pure helper.
+  reqRem <- withBody (BSC.pack "{\"RemoveData\":true}") adminReqBase
+  rRem <- runRoute "POST" ["Torrents", "deadbeef", "Remove"] reqRem
+  check "POST /Torrents/:id/Remove with RemoveData=true + deluge down + unknown id -> 404"
+    (respStatus rRem) 404
+  let hashA = "0123456789abcdef0123456789abcdef01234567" :: String
+      magOf h = T.pack ("magnet:?xt=urn:btih:" ++ h ++ "&dn=x")
+      hashB = replicate 40 'f'
+      mkRem rid title st mag rel = (mkReq title st)
+        { reqId = rid, reqMagnet = mag, reqSourceRelease = rel }
+      reqsRem =
+        [ mkRem "rA" "Some Movie" Downloading (Just (magOf hashA)) Nothing            -- hash match
+        , mkRem "rB" "Some Movie" Pending Nothing (Just "Some Movie 2026 1080p")      -- name/release match
+        , mkRem "rC" "Some Movie" Failed (Just (magOf hashA)) Nothing                 -- not active -> ignored
+        , mkRem "rD" "Other Film" Downloading (Just (magOf hashB)) Nothing             -- no match
+        ]
+  check "m100 requestsToFailOnRemove: hash + name matches, inactive/unknown ignored"
+    (requestsToFailOnRemove (T.pack hashA) (Just "Some Movie 2026 1080p") reqsRem)
+    ["rA", "rB"]
+  check "m100 requestsToFailOnRemove: no torrent name captured -> hash matches only"
+    (requestsToFailOnRemove (T.pack hashA) Nothing reqsRem)
+    ["rA"]
+  check "m100 requestsToFailOnRemove: unknown removed id + name -> name matches only, uppercase hash ok"
+    (requestsToFailOnRemove "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" (Just "Other Film 2025") reqsRem)
+    ["rD"]
   -- m27 dashboard markers
   let m27Markers =
         [ "Download client", "id='dlsec'", "id='dlcfg'", "id='dlstatus'"

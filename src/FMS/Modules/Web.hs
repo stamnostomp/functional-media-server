@@ -652,6 +652,7 @@ dashboardPageHtml = LBSC.pack (unlines
   , "  var r=LAST_RESULTS[ix]; if (!r) { return; }"
   , "  var body={Title:r.Title, Type:(el('st').value||'movie'), TrackerId:r.IndexerId, Release:r.Title};"
   , "  if (r.SizeBytes!=null) { body.SizeBytes=r.SizeBytes; }"
+  , "  if (r.Seeders!=null) { body.Seeders=r.Seeders; }"  -- m99: send the release's seeders so a 0-seeder release is rejected server-side
   , "  if (r.Magnet) { body.Magnet=r.Magnet; }"
   , "  if (r.DownloadUrl) { body.DownloadUrl=location.origin+r.DownloadUrl; }"
   , "  fetch('/Requests',{method:'POST',headers:{'X-Emby-Token':TOKEN,'Content-Type':'application/json'},body:JSON.stringify(body)})"
@@ -659,7 +660,7 @@ dashboardPageHtml = LBSC.pack (unlines
   , "    .then(function(o){"
   , "      if (o.code===201 || o.code===200) { reqNotice('REQUESTED ('+(o.d.Status||'')+')'); }"
   , "      else if (o.code===409) { reqNotice('ALREADY IN PROGRESS'); }"
-  , "      else { reqNotice('REQUEST FAILED ('+o.code+')'); }"
+  , "      else { reqNotice('REQUEST FAILED ('+o.code+')'+(o.d.error?': '+o.d.error:'')); }"  -- m99: surface the server error text (e.g. 0-seeder rejection)
   , "      if (currentTab==='requests') { renderRequests(); }"
   , "    })"
   , "    .catch(function(){ reqNotice('REQUEST FAILED'); });"

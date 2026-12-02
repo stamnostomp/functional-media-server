@@ -83,6 +83,7 @@ data CreateRequest = CreateRequest
   , crTrackerId :: Maybe Text
   , crDownloadUrl :: Maybe Text
   , crMagnet   :: Maybe Text
+  , crSeeders  :: Maybe Int      -- ^ seeders of the chosen release at request time; 0 is rejected (m99: a 0-seeder release can never download on this NAT)
   }
 
 instance FromJSON CreateRequest where
@@ -102,6 +103,7 @@ instance FromJSON CreateRequest where
       <*> o .:? "TrackerId"
       <*> o .:? "DownloadUrl"
       <*> o .:? "Magnet"
+      <*> o .:? "Seeders"
 
 -- Handlers ------------------------------------------------------------------
 
@@ -393,6 +395,11 @@ createRequestHandler _captures req = do
   if T.strip (crTitle cr) == ""
     then throwError (BadRequest "Title must be non-empty")
     else pure ()
+  -- m99: reject releases with 0 seeders (they stall forever on this NAT);
+  -- unknown seeders (field absent) are allowed
+  case crSeeders cr of
+    Just s | s <= 0 -> throwError (BadRequest "release has 0 seeders - pick a different release")
+    _ -> pure ()
   mUser <- currentUserFromReq req
   all' <- listRequests
   case duplicateOf (crTitle cr) all' of

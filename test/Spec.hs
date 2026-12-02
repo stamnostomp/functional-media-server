@@ -4104,7 +4104,7 @@ main = do
         , reqSourceUrl = Nothing, reqMagnet = Nothing, reqDownloadUrl = Nothing
         , reqCreatedAt = reqT0, reqUpdatedAt = reqT0
         , reqApprovedBy = Nothing, reqError = Nothing, reqDownloadDir = Nothing
-        , reqProgress = Nothing, reqTorrentState = Nothing }
+        , reqProgress = Nothing, reqTorrentState = Nothing, reqSeeds = Nothing, reqPeers = Nothing }
       reqT0 = UTCTime (fromGregorian 2026 1 1) 0
   check "duplicateOf: active match, rejected ignored, other title no"
     [ fmap reqId (duplicateOf "The Matrix" [mkReq "the matrix" Pending])
@@ -4119,7 +4119,7 @@ main = do
   check "Request ToJSON: PascalCase API keys"
     reqKeys
     [ "ApprovedBy", "CreatedAt", "DownloadDir", "DownloadUrl", "Episode", "Error", "Id", "Magnet"
-    , "MediaType", "Progress", "Query", "Season", "SizeBytes", "SourceIndexer", "SourceRelease", "SourceUrl"
+    , "MediaType", "Peers", "Progress", "Query", "Season", "Seeds", "SizeBytes", "SourceIndexer", "SourceRelease", "SourceUrl"
     , "Status", "Title", "TmdbId", "TorrentState", "UpdatedAt", "UserId", "UserName", "Year" ]
   check "Request JSON roundtrip (PascalCase)"
     [ Aeson.decode (Aeson.encode (mkReq "Dune" Downloading)) == Just (mkReq "Dune" Downloading) ]
@@ -4828,6 +4828,8 @@ main = do
   -- milestone 37: live deluge progress on requests
   let sts37 = [ ("Shrek.2001.1080p.BluRay.x265-LAMA", "Downloading", 42.5, 1024.0)
               , ("Other Movie 2020", "Seeding", 100.0, 0.0) ]
+      sts37r = [ ("Shrek.2001.1080p.BluRay.x265-LAMA", "Downloading", 42.5, 1024.0, 0, 4)
+               , ("Other Movie 2020", "Seeding", 100.0, 0.0, 12, 3) ]
   check "m37 matchTorrentProgress: release-name match"
     (matchTorrentProgress "Shrek 2001" (Just "Shrek 2001 1080p BluRay x265-LAMA") sts37)
     (Just (42.5, "Downloading"))
@@ -4900,14 +4902,22 @@ main = do
         , T.isInfixOf "\"id\":5" enc ))
     (True, True, True, True, True, True, True)
   -- m50: attachLiveProgress fills ANY matching request (not only Downloading)
-  check "m50 attachLiveProgress: Imported request with matching Seeding torrent gets Progress 100/Seeding"
-    (map (\rq -> (reqStatus rq, reqProgress rq, reqTorrentState rq))
-      (attachLiveProgress sts37 [(mkReq "Other Movie" Imported) { reqSourceRelease = Just "Other Movie 2020" }]))
-    [(Imported, Just 100.0, Just "Seeding")]
-  check "m50 attachLiveProgress: non-matching stays null, Downloading still filled"
-    (map (\rq -> (reqProgress rq, reqTorrentState rq))
-      (attachLiveProgress sts37 [mkReq "Nope" Imported, mkReq "Shrek 2001" Downloading]))
-    [(Nothing, Nothing), (Just 42.5, Just "Downloading")]
+  check "m50 attachLiveProgress: Imported request with matching Seeding torrent gets Progress 100/Seeding + Seeds/Peers"
+    (map (\rq -> (reqStatus rq, reqProgress rq, reqTorrentState rq, reqSeeds rq, reqPeers rq))
+      (attachLiveProgress sts37r [(mkReq "Other Movie" Imported) { reqSourceRelease = Just "Other Movie 2020" }]))
+    [(Imported, Just 100.0, Just "Seeding", Just 12, Just 3)]
+  check "m50 attachLiveProgress: non-matching stays null, Downloading still filled with Seeds/Peers"
+    (map (\rq -> (reqProgress rq, reqTorrentState rq, reqSeeds rq, reqPeers rq))
+      (attachLiveProgress sts37r [mkReq "Nope" Imported, mkReq "Shrek 2001" Downloading]))
+    [(Nothing, Nothing, Nothing, Nothing), (Just 42.5, Just "Downloading", Just 0, Just 4)]
+  check "attachLiveProgress: rich statuses fill Progress/TorrentState/Seeds/Peers together"
+    (map (\rq -> (reqProgress rq, reqTorrentState rq, reqSeeds rq, reqPeers rq))
+      (attachLiveProgress sts37r [(mkReq "Shrek 2001" Downloading) { reqSourceRelease = Just "Shrek 2001 1080p BluRay x265-LAMA" }]))
+    [(Just 42.5, Just "Downloading", Just 0, Just 4)]
+  check "attachLiveProgress: deluge down (empty rich list) leaves Progress/TorrentState/Seeds/Peers Nothing"
+    (map (\rq -> (reqProgress rq, reqTorrentState rq, reqSeeds rq, reqPeers rq))
+      (attachLiveProgress [] [mkReq "Shrek 2001" Downloading]))
+    [(Nothing, Nothing, Nothing, Nothing)]
   check "m37 parseTorrentStatuses: result object -> tuples (sorted; KeyMap order is arbitrary)"
     (fmap (sort . parseTorrentStatuses) (Aeson.decode' (LBSC.pack "{\"t1\":{\"name\":\"A Movie\",\"state\":\"Downloading\",\"progress\":42.5,\"download_payload_rate\":1024},\"t2\":{\"name\":\"B\",\"state\":\"Seeding\",\"progress\":100}}")))
     (Just [("A Movie", "Downloading", 42.5, 1024.0), ("B", "Seeding", 100.0, 0.0)])
@@ -5071,9 +5081,9 @@ main = do
             , "            state['connected'] = True; res = True"
             , "        elif m == 'core.get_torrents_status' and state['connected']:"
             , "            if mode == 'full':"
-            , "                res = {'t1': {'name': 'Shrek.2001.1080p.BluRay.x265-LAMA', 'state': 'Seeding', 'progress': 100.0, 'download_payload_rate': 0}}"
+            , "                res = {'t1': {'name': 'Shrek.2001.1080p.BluRay.x265-LAMA', 'state': 'Seeding', 'progress': 100.0, 'download_payload_rate': 0, 'num_seeds': 5, 'num_peers': 9}}"
             , "            else:"
-            , "                res = {'t1': {'name': 'Shrek.2001.1080p.BluRay.x265-LAMA', 'state': 'Downloading', 'progress': 50.0, 'download_payload_rate': 2048}}"
+            , "                res = {'t1': {'name': 'Shrek.2001.1080p.BluRay.x265-LAMA', 'state': 'Downloading', 'progress': 50.0, 'download_payload_rate': 2048, 'num_seeds': 0, 'num_peers': 2}}"
             , "        payload = json.dumps({'result': res, 'error': None, 'id': req.get('id')}).encode()"
             , "        self.send_response(200)"
             , "        self.send_header('Content-Type', 'application/json')"
@@ -5101,16 +5111,50 @@ main = do
             (\_ -> do
               rok <- waitForFile (m38log ++ ".ready") 40
               if not rok then putStrLn "PASS: m38 mock phase skipped (mock did not start)" else act)
+      let basicOf = map (\(n, s, p, r, _, _) -> (n, s, p, r)) . either (const []) id
+          reqRespBody r = case r of
+            Right (ResponseBuilder _ _ b) -> LBS.toStrict (toLazyByteString b)
+            _ -> ""
+          runReqRoute rq = case firstMatch requestsRoutes "GET" ["Requests"] of
+            Just (rt, caps2) -> runApp env38 (routeHandler rt caps2 rq)
+            Nothing          -> pure (Left (NotFound "no route"))
       runMock "half" $ do
-        _ <- runApp env38 (fetchTorrentStatuses >>= \est -> listRequests >>= markImported (either (const []) id est))
+        _ <- runApp env38 (fetchTorrentStatuses >>= \est -> listRequests >>= markImported (basicOf est))
         st38a <- runApp env38 (fmap reqStatus <$> getRequest "r38")
         check "m38 live: torrent at 50% with file present -> stays Downloading"
           (either (const Nothing) id st38a) (Just Downloading)
+        -- GET /Requests against the live mock deluge (half mode: 0 seeds / 2 peers
+        -- at 50%): rows carry the live Seeds/Peers values
+        rLive <- runReqRoute defaultRequest
+        check "GET /Requests with live mock deluge: body rows carry Seeds/Peers values"
+          [ "\"Seeds\":0" `BSC.isInfixOf` reqRespBody rLive
+          , "\"Peers\":2" `BSC.isInfixOf` reqRespBody rLive ]
+          [True, True]
       runMock "full" $ do
-        _ <- runApp env38 (fetchTorrentStatuses >>= \est -> listRequests >>= markImported (either (const []) id est))
+        _ <- runApp env38 (fetchTorrentStatuses >>= \est -> listRequests >>= markImported (basicOf est))
         st38b <- runApp env38 (fmap reqStatus <$> getRequest "r38")
         check "m38 live: torrent Seeding 100% with file present -> Imported"
           (either (const Nothing) id st38b) (Just Imported)
+      -- GET /Requests with deluge down: 200 and rows carry the Seeds/Peers keys as null
+      -- (empty download dir, so no auto-import / library rescan is triggered)
+      let rqDownDir = "/tmp/fms-m38-reqs-down"
+      resetDir rqDownDir
+      createDirectoryIfMissing True (rqDownDir </> "dl")
+      let cfgDown = cfg38 { configStateDir = rqDownDir, configDownloadDir = rqDownDir </> "dl"
+                          , configDelugeUrl = "http://127.0.0.1:1/json" }
+      envDown <- newAppEnv cfgDown
+      _ <- runApp envDown (loadRequestsIntoState >> loadRequestSettingsIntoState >> insertRequest r38)
+      let runReqDown rq = case firstMatch requestsRoutes "GET" ["Requests"] of
+            Just (rt, caps2) -> runApp envDown (routeHandler rt caps2 rq)
+            Nothing          -> pure (Left (NotFound "no route"))
+      rDown <- runReqDown defaultRequest
+      check "GET /Requests with deluge down -> 200"
+        [ case rDown of Right (ResponseBuilder st _ _) -> statusCode st; _ -> 0 ] [200]
+      check "GET /Requests with deluge down: rows carry Seeds/Peers keys as null"
+        [ "\"Requests\":[" `BSC.isInfixOf` reqRespBody rDown
+        , "\"Seeds\":null" `BSC.isInfixOf` reqRespBody rDown
+        , "\"Peers\":null" `BSC.isInfixOf` reqRespBody rDown ]
+        [True, True, True]
 
   -- milestone 45: episodes refresh via TMDB TV search (mock /search/tv)
   case mPy of

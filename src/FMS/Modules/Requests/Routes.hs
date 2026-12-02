@@ -42,7 +42,7 @@ import FMS.Modules.Metadata.Nfo (episodeNfoXml, movieNfoXml, tvShowNfoXml)
 import FMS.Modules.Metadata.Api.Types (TmdbResult (..), cleanTitleForProvider, pickTmdbResult, releaseYear)
 import FMS.Modules.Requests.Monad (MonadRequests (..), getRequestSettings, newRequestId, updateRequestSettings)
 import FMS.Modules.AnnounceTrackers (currentAnnounceTrackers)
-import FMS.Modules.Requests.Push (autoApproveSize, delugeLoginTest, delugeTorrentStatuses, importComplete, matchTorrentName, matchTorrentProgress, matchesDownloadAny, matchesRequestDownload, parseProxiedPath, pushRequest)
+import FMS.Modules.Requests.Push (autoApproveSize, delugeLoginTest, delugeTorrentStatusesRich, importComplete, matchTorrentName, matchesDownloadAny, matchesRequestDownload, matchesTorrentTitle, parseProxiedPath, pushRequest)
 import FMS.Modules.Requests.Types (Request (..), RequestSettings (..), RequestStatus (..), SettingsPatch (..), duplicateOf, effectiveAutoApproveGb, isActiveStatus, mergeSettings, settingsPublicJson)
 
 jsonCT :: ResponseHeaders
@@ -285,28 +285,47 @@ fromMaybe' _ (Just x) = x
 
 -- | m38: fetch live Deluge torrent statuses ONCE per read (shared by
 -- 'markImported' and 'attachLiveProgress'); graceful [] on any failure.
-fetchTorrentStatuses :: AppM (Either String [(Text, Text, Double, Double)])
+-- Rich 6-tuples (name, state, progress, rate, seeds, peers) -- the 4-tuple
+-- consumers project with 'basicStatuses'.
+fetchTorrentStatuses :: AppM (Either String [(Text, Text, Double, Double, Int, Int)])
 fetchTorrentStatuses = do
   s <- getRequestSettings
-  est <- liftIO (delugeTorrentStatuses (rsDelugeUrl s) (rsDelugePassword s))
+  est <- liftIO (delugeTorrentStatusesRich (rsDelugeUrl s) (rsDelugePassword s))
   case est of
     Left err -> do
       logWarn ("requests: deluge status query failed: " <> T.pack err)
       pure (Left err)
     Right sts -> pure (Right sts)
 
--- | m37: fill live Deluge progress/state onto requests whose title/release
--- matches a live torrent by querying the Deluge web API
+-- | Projection of the rich status list down to the 4-tuple
+-- @(name, state, progress, rate)@ shape the file-matching / import-complete
+-- consumers ('markImported', 'importComplete', 'matchTorrentName', ...) use.
+basicStatuses :: [(Text, Text, Double, Double, Int, Int)] -> [(Text, Text, Double, Double)]
+basicStatuses = map (\(n, s, p, r, _, _) -> (n, s, p, r))
+
+-- | m37: fill live Deluge progress/state/seeds/peers onto requests whose
+-- title/release matches a live torrent by querying the Deluge web API
 -- (core.get_torrents_status) with the effective settings. m50: ANY request
 -- status is filled (not only Downloading), so an Imported-but-still-seeding
 -- torrent keeps Progress 100 / TorrentState Seeding. Failure-graceful: on
 -- any error the fields stay Nothing (null).
-attachLiveProgress :: [(Text, Text, Double, Double)] -> [Request] -> [Request]
+attachLiveProgress :: [(Text, Text, Double, Double, Int, Int)] -> [Request] -> [Request]
 attachLiveProgress statuses reqs = map (fillOne statuses) reqs
   where
-    fillOne sts r = case matchTorrentProgress (reqTitle r) (reqSourceRelease r) sts of
-      Just (p, st) -> r { reqProgress = Just p, reqTorrentState = Just st }
-      Nothing      -> r
+    fillOne sts r = case matchRich (reqTitle r) (reqSourceRelease r) sts of
+      Just (_name, st, p, _rate, seeds, peers) ->
+        r { reqProgress = Just p, reqTorrentState = Just st
+          , reqSeeds = Just seeds, reqPeers = Just peers }
+      Nothing -> r
+    -- same normalized equality/containment rule as the janitor's matchRich
+    -- (Janitor is not imported here to avoid a module cycle; the rule lives
+    -- in the exported 'matchesTorrentTitle')
+    matchRich title mRelease torrents =
+      case filter matchesOne torrents of
+        (t : _) -> Just t
+        []      -> Nothing
+      where
+        matchesOne (name, _, _, _, _, _) = matchesTorrentTitle title mRelease name
 
 -- | @GET /Requests@ -> @{\"Requests\": [...], \"TotalRecordCount\": n}@.
 -- Non-admins see only their own requests; admins see all. The optional
@@ -318,9 +337,9 @@ listRequestsHandler _captures req = do
   all0 <- listRequests
   est <- fetchTorrentStatuses       -- m38: one Deluge query per read
   let sts = either (const []) id est   -- m92: keep graceful-[] but remember the error
-  markImported sts all0
+  markImported (basicStatuses sts) all0
   all' <- listRequests
-  let all'' = attachLiveProgress sts all'   -- m37: live Deluge progress on Downloading rows
+  let all'' = attachLiveProgress sts all'   -- m37: live Deluge progress/state/seeds/peers on rows
   let isAdminUser = maybe True isAdmin mUser  -- open mode (no user) sees all
       qparams = queryParams (queryString req)
   filtered <- case lookup "userid" qparams of
@@ -348,7 +367,7 @@ getRequestHandler captures req = do
   all0 <- listRequests
   est <- fetchTorrentStatuses       -- m38: one Deluge query per read
   let sts = either (const []) id est
-  markImported sts all0
+  markImported (basicStatuses sts) all0
   m <- getRequest rid
   case m of
     Nothing -> throwError (NotFound ("no request with id " <> rid))
@@ -420,6 +439,8 @@ createRequestHandler _captures req = do
             , reqDownloadDir = Just (rsDownloadDir s)   -- m27: stamp the location
             , reqProgress = Nothing      -- m37: live-only, filled on read
             , reqTorrentState = Nothing  -- m37: live-only, filled on read
+            , reqSeeds = Nothing         -- live-only, filled on read
+            , reqPeers = Nothing         -- live-only, filled on read
             }
       _ <- insertRequest r0
       -- m20b: auto-approved requests are pushed immediately

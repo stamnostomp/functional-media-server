@@ -5,15 +5,43 @@
 #   docker load < result
 # Then:
 #   docker compose up -d
+#
+# Wiring: fms pushes magnets to deluge's web JSON-RPC at
+# http://deluge:8112/json over the shared compose network (service-name
+# DNS). Both containers mount ./downloads at /downloads, and fms
+# registers /downloads as the "Downloads" library folder at boot, so
+# finished torrents auto-import into the library. The dashboard
+# /dashboard TORRENTS tab talks only to fms (fms proxies deluge);
+# port 8112 is published just for debugging the deluge web UI directly.
 services:
   fms:
     image: functional-media-server:latest
+    depends_on:
+      - deluge
     ports:
       - "8096:8096"
     volumes:
       - ./media:/media:ro
       - ./var:/var/lib/fms
+      - ./downloads:/downloads
     environment:
       # FMS_ADMIN_PASSWORD=change-me   # bootstrap admin password (optional)
       FMS_SERVER_NAME: Functional Media Server
+      FMS_DELUGE_URL: http://deluge:8112/json
+      FMS_DELUGE_PASSWORD: deluge   # linuxserver default web password; change it in ./var/deluge and update here
+      FMS_DOWNLOAD_DIR: /downloads
+    restart: unless-stopped
+  deluge:
+    image: lscr.io/linuxserver/deluge:latest
+    ports:
+      - "8112:8112"          # optional: direct deluge web ui for debugging only
+      - "6881:6881"           # torrent traffic (tcp+udp)
+      - "6881:6881/udp"
+    volumes:
+      - ./downloads:/downloads
+      - ./var/deluge:/config
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Etc/UTC
     restart: unless-stopped

@@ -120,6 +120,7 @@ modules = [libraryModule, streamModule, statsModule, metadataModule]
 | stream   | (uses library)  | GET /stream/:id — file bytes, honors =Range= (single range)   |
 | stats    | =stats.items=   | POST /progress, GET /continuewatching, /popular, /new         |
 | metadata | =metadata.cache=| NFO parsing + TMDB / TvMaze lookups + cache                  |
+| torrents | =requests.settings= | GET /Torrents, GET /Torrents/Status, GET /Torrents/:id, POST /Torrents, POST /Torrents/:id/{Pause,Resume,Reannounce,Remove}, DELETE /Torrents/:id |
 
 * Core types
 

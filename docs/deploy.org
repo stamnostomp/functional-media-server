@@ -71,7 +71,31 @@ UI_OUT=$(nix build ../stamno-media --no-link --print-out-paths)
 docker compose up -d
 #+end_src
 
-* Deluge in a container
+* Deluge as a compose sibling (docker)
+
+docker-compose.yml ships a =deluge= service
+(=lscr.io/linuxserver/deluge:latest=) on the same compose network as
+fms, so fms reaches the deluge-web JSON-RPC by service-name DNS at
+=http://deluge:8112/json= - no separate host-side deluge container.
+
+- Shared volume: =./downloads:/downloads= mounted in BOTH services;
+  deluge saves there and fms registers =/downloads= as the "Downloads"
+  library folder at boot, so finished torrents auto-import.
+- fms environment: =FMS_DELUGE_URL=http://deluge:8112/json=,
+  =FMS_DELUGE_PASSWORD=deluge= (linuxserver default web password -
+  change it in =./var/deluge= and update the compose file),
+  =FMS_DOWNLOAD_DIR=/downloads=.
+- Ports: 8112 published only to debug the deluge web UI directly;
+  6881 tcp+udp for torrent peer traffic.
+- The dashboard /dashboard TORRENTS tab talks only to fms, which
+  proxies deluge.
+
+* Deluge in a container (standalone, non-compose)
+
+Only needed when fms does NOT run under docker compose - compose now
+ships its own deluge sibling service (see above), and the host-side
+deluge watchdog (~/services/bin/deluge-watchdog.sh on .180) is
+superseded by the compose-managed deluge.
 
 #+begin_src sh
 docker run -d --name deluge \
@@ -89,8 +113,10 @@ Web UI at http://192.168.1.180:8112 (default password =deluge=).
 
 Dashboard (/dashboard, admin) -> TORRENTS tab -> DOWNLOAD CLIENT:
 - Deluge URL: =http://127.0.0.1:8112/json= when FMS runs on the host
-  (Option A); =http://192.168.1.180:8112/json= when FMS itself is in a
-  container (Option B) — the published host port.
+  (Option A); =http://deluge:8112/json= when running under docker
+  compose (service-name DNS, see above); =http://192.168.1.180:8112/json=
+  when FMS itself is in a plain container (Option B) - the published
+  host port.
 - Password: =deluge= (linuxserver default) or the one set in /config.
 - Download dir: the path as seen by BOTH deluge and FMS. Mount the same
   host dir at the SAME path in both (e.g. /srv/downloads -> /downloads in

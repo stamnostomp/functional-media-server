@@ -4025,13 +4025,22 @@ main = do
         , "api('/Users'", "method:'POST'" ]
       dashMarkers65 =
         [ "tabbtn-requests", "id='tab-requests'", "REQUESTS</button>"
-        , "['overview','trackers','requests','users']"
+        , "['overview','trackers','requests','users','torrents']"  -- m98: torrents tab added
         , "currentTab==='requests'"
         , "id='dlsec'", "id='metasec'" ]
   check "dashboardPageHtml m63: button-carousel tabs + users tab markers"
     (map (\m -> m `isInfixOf` dash) dashMarkers63) (replicate (length dashMarkers63) True)
   check "dashboardPageHtml m65: requests tab + dl/metadata moved into trackers tab"
     (map (\m -> m `isInfixOf` dash) dashMarkers65) (replicate (length dashMarkers65) True)
+  -- m98: TORRENTS tab — deluge client through the backend /Torrents API
+  let m98Markers =
+        [ "tabbtn-torrents", "id='tab-torrents'", "TORRENTS</button>"
+        , "currentTab==='torrents'", "renderTorrents"
+        , "api('/Torrents/Status')", "api('/Torrents')", "api('/Torrents/'+"
+        , "addTorrent", "postTorrentAction", "removeTorrent"
+        , "id='torrents'", "id='torrentstatus'", "id='addmagnet'" ]
+  check "dashboardPageHtml m98: torrents tab markers present"
+    (map (\m -> m `isInfixOf` dash) m98Markers) (replicate (length m98Markers) True)
   check "dashboardPageHtml: contains all required markers"
     (map (\m -> m `isInfixOf` dash) dashMarkers) (replicate (length dashMarkers) True)
   let stamnoTokens =

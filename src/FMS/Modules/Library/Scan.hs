@@ -340,20 +340,45 @@ versionTokens =
   , "hdtv", "hdtvrip", "dvdrip", "remux", "uncut", "extended", "proper"
   , "repack", "imax", "x264", "x265", "h264", "hevc", "aac", "dts"
   , "ac3", "51", "20", "hdr", "sdr"
+  -- m107: bit-depth / HDR / audio / edition tokens that used to leak into the
+  -- key ("10bit" survived because it is not ALL-UPPERCASE and was not listed)
+  , "8bit", "10bit", "12bit", "bit", "hi10p", "hi444p", "hi444pp"
+  , "hdr10", "hdr10plus", "dv", "doovi", "atmos", "truehd", "opus", "flac"
+  , "subbed", "dubbed", "remastered"
   ]
 
--- | Pure (milestone 4j): normalize a file base name (WITHOUT extension) for
--- multi-version grouping: bracketed groups @[1080p]@ and dots/underscores/
--- dashes become spaces (after pre-replacing the dotted forms @5.1@, @2.0@,
--- @web-dl@ so they survive as single tokens); every word in
--- 'versionTokens' (case-insensitive) is dropped, as are ALL-UPPERCASE words
--- of length >= 2 (release-group tags like @-GRP@); the rest is lowercased,
--- joined with single spaces and trimmed. E.g.
+-- | Replace every occurrence of @needle@ in @t@ with @repl@, EXCEPT when the
+-- character immediately AFTER the match is a digit (m107: the blanket
+-- @T.replace "5.1" ...@ mangled @x265.10bit@ into @x26 51 0bit@ because the
+-- @5.1@ inside @265.10@ was rewritten; @AAC5.1-@ has no digit after @5.1@ and
+-- is still rewritten correctly).
+replaceNotBeforeDigit :: Text -> Text -> Text -> Text
+replaceNotBeforeDigit needle repl = go
+  where
+    n = T.length needle
+    go t
+      | needle `T.isPrefixOf` t =
+          let rest = T.drop n t
+          in if not (T.null rest) && isDigit (T.head rest)
+               then T.take n t <> go rest
+               else repl <> go rest
+      | T.null t = t
+      | otherwise = T.singleton (T.head t) <> go (T.tail t)
+
+-- | Pure (milestone 4j, m107): normalize a file base name (WITHOUT extension)
+-- for multi-version grouping: bracketed groups @[1080p]@ and dots/
+-- underscores/dashes become spaces (after pre-replacing the dotted forms
+-- @5.1@, @2.0@, @web-dl@ so they survive as single tokens -- but only when not
+-- followed by a digit, so @x265.10bit@ keeps its @10bit@ token intact);
+-- every word in 'versionTokens' (case-insensitive, now including bit-depth
+-- tokens like @10bit@) is dropped, as are ALL-UPPERCASE words of length >= 2
+-- (release-group tags like @-GRP@); the rest is lowercased, joined with single
+-- spaces and trimmed. E.g.
 -- @\"Movie.Name.2019.1080p.BluRay.x264-GRP\"@ -> @\"movie name 2019\"@.
 normalizeVersionTitle :: Text -> Text
 normalizeVersionTitle base0 =
-  let dotted = T.replace "web-dl" "webdl"
-             (T.replace "5.1" " 51 " (T.replace "2.0" " 20 " base0))
+  let dotted = replaceNotBeforeDigit "web-dl" "webdl"
+             (replaceNotBeforeDigit "5.1" " 51 " (replaceNotBeforeDigit "2.0" " 20 " base0))
       spaced = T.concatMap (\c -> if c `elem` (". _[]()-" :: String) then " " else T.singleton c) dotted
       keep w = let lw = T.toLower w
                in lw `notElem` versionTokens

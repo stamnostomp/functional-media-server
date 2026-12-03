@@ -765,6 +765,67 @@ main = do
   closeAcidState st106
   removeDirectoryRecursive acidDir106
   removeDirectoryRecursive acidDir
+  -- m107 regression: the legacy-merge in Library/Monad.hs must merge ANY donor
+  -- whose paths are all members of one surviving scanned group -- even when the
+  -- donor already has a NON-EMPTY itemVersions list (m106 only merged
+  -- itemVersions == [] donors). Three registered items (one carrying 2
+  -- versions) whose paths form one group -> after the merge exactly ONE item
+  -- remains, with all 3 paths best-first and the survivor's id preserved.
+  let acidDir107 = "/tmp/fms-test-acid-107"
+      ytsA = "/dl/a/You.Can.See.Everything.2026.1080p.WEBRip.x264.AAC5.1-[YTS.GG - YTS.BZ].mkv"
+      ytsB = "/dl/b/You.Can.See.Everything.2026.1080p.WEBRip.x265.10bit.AAC5.1-[YTS.GG - YTS.BZ].mkv"
+      ytsC = "/dl/c/You.Can.See.Everything.2026.2160p.4K.WEB.x265.10bit.AAC5.1-[YTS.GG - YTS.BZ].mkv"
+  let groups107 = groupVersions [("1", ytsA, 2000), ("1", ytsB, 3000), ("1", ytsC, 8000)]
+  check "m107 the three live paths form ONE version group" 1 (length groups107)
+  let group107 = head groups107
+      allVersions107 = map fst group107          -- best first
+      primary107 = case group107 of ((p, _) : _) -> p; [] -> ""
+  check "m107 group is best-first (2160p primary, then x265 1080p, then x264)"
+    [ytsC, ytsB, ytsA] allVersions107
+  resetDir acidDir107
+  createDirectoryIfMissing True acidDir107
+  st107 <- openLocalStateFrom acidDir107 initialLibraryState
+  survivorId107 <- update st107 (RegisterItem primary107 (testItem { itemPath = primary107 }))
+  -- donor 1: plain singleton (itemVersions == [])
+  donorAId107 <- update st107 (RegisterItem ytsA (testItem { itemPath = ytsA }))
+  -- donor 2: already carries a NON-EMPTY version list (live item 19 case)
+  donorBId107 <- update st107 (RegisterItem ytsB (testItem { itemPath = ytsB, itemVersions = [ytsB, ytsA] }))
+  check "m107 three items registered with pairwise-distinct ids"
+    3 (length (Set.fromList [survivorId107, donorAId107, donorBId107]))
+  check "m107 donor ids differ from survivor id"
+    True (donorAId107 /= survivorId107 && donorBId107 /= survivorId107)
+  -- the m107 merge sequence (as in Library/Monad.hs): for EACH donor whose
+  -- paths are all members of the surviving group, set the SURVIVOR's versions
+  -- via a self-rekey, then RemovePaths the donor's paths (never the primary)
+  let mergeDonor donorPaths = do
+        rekeyed <- update st107 (RekeyItem primary107 primary107 allVersions107)
+        removed <- update st107 (RemovePaths (filter (/= primary107) donorPaths))
+        pure (rekeyed, removed)
+  (rkA, rmA) <- mergeDonor [ytsA]
+  (rkB, rmB) <- mergeDonor [ytsB, ytsA]
+  check "m107 survivor self-rekey succeeds for both donors" (True, True) (rkA, rkB)
+  check "m107 RemovePaths removed the donor paths (A once, B once; A already gone on 2nd)"
+    (1, 1) (rmA, rmB)
+  items107 <- query st107 GetAllItems
+  check "m107 exactly ONE item remains after merging both donors" 1 (length items107)
+  let mOnly107 = listToMaybe items107
+  check "m107 survivor kept its ORIGINAL id (not clobbered by donors)"
+    (Just survivorId107) (fmap itemId mOnly107)
+  check "m107 survivor itemVersions holds all 3 paths best-first"
+    (Just allVersions107) (fmap itemVersions mOnly107)
+  mPrimaryId107 <- query st107 (GetIdByPath primary107)
+  check "m107 pathToId maps the primary path to the survivor's id"
+    (Just survivorId107) mPrimaryId107
+  mDonorAId107 <- query st107 (GetIdByPath ytsA)
+  check "m107 donor path A is gone from pathToId" Nothing mDonorAId107
+  mDonorBId107 <- query st107 (GetIdByPath ytsB)
+  check "m107 donor path B is gone from pathToId" Nothing mDonorBId107
+  mItemA107 <- query st107 (GetItemById donorAId107)
+  check "m107 donor item A is gone from idToItem" Nothing mItemA107
+  mItemB107 <- query st107 (GetItemById donorBId107)
+  check "m107 donor item B is gone from idToItem" Nothing mItemB107
+  closeAcidState st107
+  removeDirectoryRecursive acidDir107
 
   -- FMS.Core.Process (milestone 6a encoding bugfix): subprocess pipes are
   -- read as raw bytes and rendered with showBS, which maps one byte to
@@ -3046,6 +3107,52 @@ main = do
     "movie 2020" (normalizeVersionTitle "Movie.2020.1080p.5.1.AC3")
   check "normalizeVersionTitle plain name unchanged (lowercased)"
     "movie name" (normalizeVersionTitle "Movie Name")
+  -- m107: the three live YTS releases of the same movie (x264 1080p,
+  -- x265 10bit 1080p, x265 10bit 2160p) must ALL normalize to the SAME key.
+  -- Before the fix the x265/2160p names gave "you can see everything 2026 x26 0bit"
+  -- ("10bit" was not a versionToken and the "5.1" pre-replace mangled
+  -- "x265.10bit" into "x26 51 0bit").
+  let yts264  = "You.Can.See.Everything.2026.1080p.WEBRip.x264.AAC5.1-[YTS.GG - YTS.BZ]"
+      yts265  = "You.Can.See.Everything.2026.1080p.WEBRip.x265.10bit.AAC5.1-[YTS.GG - YTS.BZ]"
+      yts2160 = "You.Can.See.Everything.2026.2160p.4K.WEB.x265.10bit.AAC5.1-[YTS.GG - YTS.BZ]"
+  check "m107 x264 1080p YTS base name normalizes"
+    "you can see everything 2026" (normalizeVersionTitle (T.pack yts264))
+  check "m107 x265 10bit 1080p YTS base name normalizes"
+    "you can see everything 2026" (normalizeVersionTitle (T.pack yts265))
+  check "m107 x265 10bit 2160p YTS base name normalizes"
+    "you can see everything 2026" (normalizeVersionTitle (T.pack yts2160))
+  check "m107 all three live base names normalize EQUAL"
+    (normalizeVersionTitle (T.pack yts264))
+    (normalizeVersionTitle (T.pack yts2160))
+  check "m107 all three live base names normalize EQUAL (x265 vs x264)"
+    (normalizeVersionTitle (T.pack yts265))
+    (normalizeVersionTitle (T.pack yts264))
+  check "m107 x265.10bit is not mangled by the 5.1 pre-replace (no x26/0bit residue)"
+    False (T.isInfixOf "x26" (normalizeVersionTitle (T.pack yts265)))
+  check "m107 'Movie.Name.2019.1080p.BluRay.x264-GRP' example unchanged"
+    "movie name 2019"
+    (normalizeVersionTitle "Movie.Name.2019.1080p.BluRay.x264-GRP")
+  check "m107 different years stay separate"
+    "movie name 2025"
+    (normalizeVersionTitle "Movie.Name.2025.1080p.WEBRip.x264-GRP")
+  check "m107 different years do NOT normalize equal"
+    False
+    (normalizeVersionTitle "Movie.Name.2025.1080p.WEBRip.x264-GRP"
+       == normalizeVersionTitle "Movie.Name.2026.1080p.WEBRip.x264-GRP")
+  check "m107 title words survive (not release tokens)"
+    "you can see everything 2026" (normalizeVersionTitle (T.pack yts264))
+  check "m107 groupVersions puts the three live releases in ONE group"
+    1
+    (length (groupVersions
+      [ ("1", "/dl/a/" ++ yts264  ++ ".mkv", 2000)
+      , ("1", "/dl/b/" ++ yts265  ++ ".mkv", 3000)
+      , ("1", "/dl/c/" ++ yts2160 ++ ".mkv", 8000) ]))
+  check "m107 group of live releases is best-first (2160p, then bigger 1080p, then x264)"
+    ["/dl/c/" ++ yts2160 ++ ".mkv", "/dl/b/" ++ yts265 ++ ".mkv", "/dl/a/" ++ yts264 ++ ".mkv"]
+    (map fst (head (groupVersions
+      [ ("1", "/dl/a/" ++ yts264  ++ ".mkv", 2000)
+      , ("1", "/dl/b/" ++ yts265  ++ ".mkv", 3000)
+      , ("1", "/dl/c/" ++ yts2160 ++ ".mkv", 8000) ])))
   check "versionRank ordering 8k>4k=2160p>1080p>720p>480p>none"
     [5, 4, 4, 3, 2, 1, 0]
     (map versionRank ["Movie.8k", "Movie.4K", "Movie.2160p", "Movie.1080p", "Movie.720p", "Movie.480p", "Movie"])

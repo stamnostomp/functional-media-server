@@ -428,14 +428,14 @@ pushRequest delugeUrl delugePassword downloadDir mMagnet mDownloadUrl title trac
                 pure (Right ())
           Nothing -> pure (Left "no download source")
 
--- | m80/m102: core.set_config body that re-asserts the client settings FMS
--- needs on every push/poll (best-effort). m102: uTP-ONLY - the upstream NAT
--- blocks outbound TCP to classic peer ports 6881-6891, so only uTP/UDP
--- carries peer traffic here; TCP is disabled entirely
--- (enable_outgoing_tcp/enable_incoming_tcp=false) so libtorrent does not
--- burn max_half_open_connections slots on dead TCP attempts (lowered to 10)
--- and mixed_mode_algorithm=0 so the peer-proportional mixed mode no longer
--- throttles uTP. Unlimited active queues remain (a stuck 0% torrent must
+-- | m80/m104: core.set_config body that re-asserts the client settings FMS
+-- needs on every push/poll (best-effort). m104: VPN forwarded port --
+-- ProtonVPN WireGuard with gluetun provides NAT-PMP port forwarding so
+-- Deluge now has a WAN-reachable forwarded listen port for both TCP and UDP;
+-- TCP is viable again and preferred via mixed_mode_algorithm=0 (prefer_tcp
+-- in libtorrent). Outbound TCP travels through the VPN tunnel, and both
+-- incoming/outgoing TCP+uTP are enabled. max_half_open_connections is
+-- raised to 20. Unlimited active queues remain (a stuck 0% torrent must
 -- not wedge the queue and starve new requests). Values are libtorrent
 -- settings_pack keys that Deluge passes straight through to the session.
 delugeSetConfigBody :: Int -> Value
@@ -444,10 +444,10 @@ delugeSetConfigBody rid =
          , "params" .= [ object
              [ "enable_outgoing_utp" .= True
              , "enable_incoming_utp" .= True
-             , "enable_outgoing_tcp" .= False
-             , "enable_incoming_tcp" .= False
+             , "enable_outgoing_tcp" .= True
+             , "enable_incoming_tcp" .= True
              , "mixed_mode_algorithm" .= (0 :: Int)
-             , "max_half_open_connections" .= (10 :: Int)
+             , "max_half_open_connections" .= (20 :: Int)
              , "max_active_downloading" .= (-1 :: Int)
              , "max_active_seeding" .= (-1 :: Int)
              , "max_active_limit" .= (-1 :: Int)

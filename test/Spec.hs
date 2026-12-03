@@ -4972,15 +4972,15 @@ main = do
     Just _  -> m83MockTests
     Nothing -> putStrLn "PASS: m83 mock-tmdb IO tests skipped (python3 not in PATH)"
 
-  check "m80/m102 delugeSetConfigBody: core.set_config with uTP-only (TCP off, mixed_mode 0, half-open 10) + unlimited queue"
+  check "m104 delugeSetConfigBody: core.set_config with TCP+uTP (prefer_tcp, half-open 20) + unlimited queue"
     (let enc = TE.decodeUtf8 (LBS.toStrict (Aeson.encode (delugeSetConfigBody 5)))
      in ( T.isInfixOf "\"method\":\"core.set_config\"" enc
         , T.isInfixOf "\"enable_outgoing_utp\":true" enc
         , T.isInfixOf "\"enable_incoming_utp\":true" enc
-        , T.isInfixOf "\"enable_outgoing_tcp\":false" enc
-        , T.isInfixOf "\"enable_incoming_tcp\":false" enc
+        , T.isInfixOf "\"enable_outgoing_tcp\":true" enc
+        , T.isInfixOf "\"enable_incoming_tcp\":true" enc
         , T.isInfixOf "\"mixed_mode_algorithm\":0" enc
-        , T.isInfixOf "\"max_half_open_connections\":10" enc
+        , T.isInfixOf "\"max_half_open_connections\":20" enc
         , T.isInfixOf "\"max_active_downloading\":-1" enc
         , T.isInfixOf "\"max_active_seeding\":-1" enc
         , T.isInfixOf "\"max_active_limit\":-1" enc

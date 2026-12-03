@@ -4452,7 +4452,7 @@ main = do
         [ "{\"aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111\":"
         , "{\"name\":\"Full Torrent\",\"state\":\"Seeding\",\"progress\":100.0,"
         , "\"download_payload_rate\":0,\"upload_payload_rate\":2048,"
-        , "\"num_seeds\":7,\"num_peers\":3,\"total_size\":1073741824,"
+        , "\"num_seeds\":7,\"num_peers\":3,\"total_seeds\":2789,\"total_peers\":542,\"total_size\":1073741824,"
         , "\"total_downloaded\":1073741824,\"eta\":0,\"ratio\":1.5,\"save_path\":\"/dl\"},"
         , "\"bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222\":{\"name\":\"Sparse\"}}"
         ])
@@ -4460,14 +4460,16 @@ main = do
         { torrentId = "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111"
         , torrentName = "Full Torrent", torrentState = "Seeding"
         , torrentProgress = 100, torrentDownloadRate = 0, torrentUploadRate = 2048
-        , torrentSeeds = 7, torrentPeers = 3, torrentTotalSize = 1073741824
+        , torrentSeeds = 7, torrentPeers = 3, torrentTotalSeeds = 2789, torrentTotalPeers = 542
+        , torrentTotalSize = 1073741824
         , torrentDownloaded = 1073741824, torrentEta = 0, torrentRatio = 1.5
         , torrentSavePath = "/dl" }
       tSparse = Torrent
         { torrentId = "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222"
         , torrentName = "Sparse", torrentState = ""
         , torrentProgress = 0, torrentDownloadRate = 0, torrentUploadRate = 0
-        , torrentSeeds = 0, torrentPeers = 0, torrentTotalSize = 0
+        , torrentSeeds = 0, torrentPeers = 0, torrentTotalSeeds = 0, torrentTotalPeers = 0
+        , torrentTotalSize = 0
         , torrentDownloaded = 0, torrentEta = 0, torrentRatio = 0
         , torrentSavePath = "" }
       parsedT = case Aeson.decode torrSample of
@@ -4478,7 +4480,7 @@ main = do
   check "parseTorrents: non-object result -> []"
     (parseTorrents (Aeson.String "nope")) []
   let encKeys = BSC.unpack (LBS.toStrict (Aeson.encode (torrentsStatusBody 4)))
-      pinnedParams = "\"params\":[{},[\"name\",\"state\",\"progress\",\"download_payload_rate\",\"upload_payload_rate\",\"num_seeds\",\"num_peers\",\"total_size\",\"total_downloaded\",\"eta\",\"save_path\",\"ratio\"]]"
+      pinnedParams = "\"params\":[{},[\"name\",\"state\",\"progress\",\"download_payload_rate\",\"upload_payload_rate\",\"num_seeds\",\"num_peers\",\"total_seeds\",\"total_peers\",\"total_size\",\"total_downloaded\",\"eta\",\"save_path\",\"ratio\"]]"
   check "torrentsStatusBody: core.get_torrents_status with exactly the pinned keys + id"
     [ "\"method\":\"core.get_torrents_status\"" `isInfixOf` encKeys
     , pinnedParams `isInfixOf` encKeys
@@ -4487,7 +4489,7 @@ main = do
   check "torrentsStatusKeys: the pinned key list"
     torrentsStatusKeys
     [ "name", "state", "progress", "download_payload_rate", "upload_payload_rate"
-    , "num_seeds", "num_peers", "total_size", "total_downloaded", "eta"
+    , "num_seeds", "num_peers", "total_seeds", "total_peers", "total_size", "total_downloaded", "eta"
     , "save_path", "ratio" ]
   let encOf v = BSC.unpack (LBS.toStrict (Aeson.encode v))
       methodIs m v = ("\"method\":\"" ++ m ++ "\"") `isInfixOf` encOf v
@@ -4522,14 +4524,16 @@ main = do
     , Just [Lit "Torrents", Capture "id", Lit "Pause"], Just [Lit "Torrents", Capture "id"] ]
   check "torrentsModule: name" (moduleName torrentsModule) "torrents"
   check "torrentsModule: route count" (length (moduleRoutes torrentsModule)) 9
-  check "Torrent ToJSON: PascalCase keys"
+  check "Torrent ToJSON: PascalCase keys including TotalSeeds/TotalPeers"
     [ fieldOf "Id" (Aeson.toJSON tFull), fieldOf "Name" (Aeson.toJSON tFull)
     , fieldOf "State" (Aeson.toJSON tFull), fieldOf "Progress" (Aeson.toJSON tFull)
     , fieldOf "DownloadRate" (Aeson.toJSON tFull), fieldOf "Seeds" (Aeson.toJSON tFull)
+    , fieldOf "TotalSeeds" (Aeson.toJSON tFull), fieldOf "TotalPeers" (Aeson.toJSON tFull)
     , fieldOf "SavePath" (Aeson.toJSON tFull) ]
     [ Just (Aeson.String "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111")
     , Just (Aeson.String "Full Torrent"), Just (Aeson.String "Seeding")
     , Just (Aeson.Number 100), Just (Aeson.Number 0), Just (Aeson.Number 7)
+    , Just (Aeson.Number 2789), Just (Aeson.Number 542)
     , Just (Aeson.String "/dl") ]
   check "Torrent JSON roundtrip" [ Aeson.decode (Aeson.encode tFull) == Just tFull ] [ True ]
   let csJ = Aeson.toJSON (ConnectionStatus True False (Just "e") (Just "2.0.4.0"))

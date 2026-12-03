@@ -18,6 +18,8 @@ data Torrent = Torrent
   , torrentUploadRate  :: !Double  -- ^ bytes/s
   , torrentSeeds       :: !Int
   , torrentPeers       :: !Int
+  , torrentTotalSeeds  :: !Int     -- ^ swarm total (tracker scrape)
+  , torrentTotalPeers  :: !Int     -- ^ swarm total (tracker scrape)
   , torrentTotalSize   :: !Double  -- ^ bytes
   , torrentDownloaded  :: !Double  -- ^ bytes
   , torrentEta         :: !Double  -- ^ seconds
@@ -35,6 +37,8 @@ instance ToJSON Torrent where
     , "UploadRate" .= torrentUploadRate t
     , "Seeds" .= torrentSeeds t
     , "Peers" .= torrentPeers t
+    , "TotalSeeds" .= torrentTotalSeeds t
+    , "TotalPeers" .= torrentTotalPeers t
     , "TotalSize" .= torrentTotalSize t
     , "Downloaded" .= torrentDownloaded t
     , "Eta" .= torrentEta t
@@ -53,6 +57,8 @@ instance FromJSON Torrent where
       <*> o .:? "UploadRate"  .!= 0
       <*> o .:? "Seeds"       .!= 0
       <*> o .:? "Peers"       .!= 0
+      <*> o .:? "TotalSeeds"  .!= 0
+      <*> o .:? "TotalPeers"  .!= 0
       <*> o .:? "TotalSize"   .!= 0
       <*> o .:? "Downloaded"  .!= 0
       <*> o .:? "Eta"         .!= 0

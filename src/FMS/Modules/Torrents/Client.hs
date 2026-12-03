@@ -61,7 +61,7 @@ import FMS.Modules.Torrents.Types (ConnectionStatus (..), Torrent (..))
 torrentsStatusKeys :: [Text]
 torrentsStatusKeys =
   [ "name", "state", "progress", "download_payload_rate", "upload_payload_rate"
-  , "num_seeds", "num_peers", "total_size", "total_downloaded", "eta"
+  , "num_seeds", "num_peers", "total_seeds", "total_peers", "total_size", "total_downloaded", "eta"
   , "save_path", "ratio" ]
 
 -- | Pure: Deluge core.get_torrents_status body asking for exactly
@@ -92,6 +92,8 @@ torrentFrom tid to = Torrent
   , torrentUploadRate   = numField "upload_payload_rate"
   , torrentSeeds        = intField "num_seeds"
   , torrentPeers        = intField "num_peers"
+  , torrentTotalSeeds   = intField "total_seeds"
+  , torrentTotalPeers   = intField "total_peers"
   , torrentTotalSize    = numField "total_size"
   , torrentDownloaded   = numField "total_downloaded"
   , torrentEta          = numField "eta"

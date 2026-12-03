@@ -746,7 +746,7 @@ dashboardPageHtml = LBSC.pack (unlines
   , "              : '';"
   , "            var stalled = t.State==='Downloading' && Number(t.Progress||0)<1 && Number(t.Seeds||0)===0;"
   , "            var warn = stalled ? ' style=\"color:#ff9800\"' : '';"
-  , "            return '<tr><td>'+esc(t.Name)+'</td><td'+warn+'>'+esc(t.State)+(stalled?' ! STALLED 0 SEEDS':'')+'</td><td'+warn+'>'+(Number(t.Progress)||0).toFixed(1)+'%</td><td>'+fmtBytes(t.DownloadRate)+'/s</td><td>'+fmtBytes(t.UploadRate)+'/s</td><td>'+esc(t.Seeds)+'/'+esc(t.Peers)+'</td><td>'+fmtBytes(t.TotalSize)+'</td><td>'+fmtEta(t.Eta)+'</td>'+(IS_ADMIN?'<td>'+btns+'</td>':'')+'</tr>';"
+  , "            return '<tr><td>'+esc(t.Name)+'</td><td'+warn+'>'+esc(t.State)+(stalled?' ! STALLED 0 SEEDS':'')+'</td><td'+warn+'>'+(Number(t.Progress)||0).toFixed(1)+'%</td><td>'+fmtBytes(t.DownloadRate)+'/s</td><td>'+fmtBytes(t.UploadRate)+'/s</td><td>'+esc(t.Seeds)+'/'+esc(t.Peers)+' ('+((t.TotalSeeds==null||t.TotalSeeds===0)?'-':t.TotalSeeds)+' swarm)</td><td>'+fmtBytes(t.TotalSize)+'</td><td>'+fmtEta(t.Eta)+'</td>'+(IS_ADMIN?'<td>'+btns+'</td>':'')+'</tr>';"
   , "          }).join('')"
   , "        + '</table>'"
   , "      : '<i>no torrents</i>';"

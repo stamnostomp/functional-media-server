@@ -115,7 +115,8 @@ import FMS.Modules.UserData.Monad (markPlayed, setFavorite, setPosition)
 import FMS.Modules.UserData.Persistence (loadUserData, saveUserData)
 import FMS.Modules.UserData.Routes (parseIdsBody)
 import FMS.Modules.AnnounceTrackers (parseTrackerList)
-import FMS.Modules.Requests.Push (autoApproveSize, base64Encode, btihFromMagnet, delugeAddFileBody, delugeAddMagnetBody, delugeConnectedBody, delugeConnectBody, delugeGetHostsBody, delugeLoginBody, delugeLoginTest, delugeSetConfigBody, delugeSetTrackersBody, delugeTorrentStatuses, delugeTorrentsStatusBody, getFirstHostId, importComplete, matchTorrentName, matchTorrentProgress, matchesDownload, matchesDownloadAny, matchesRequestDownload, matchesTorrentTitle, parseProxiedPath, parseTorrentStatuses, parseTorrentStatusesRich, pushRequest, slugify)
+import FMS.Modules.Requests.Push (autoApproveSize, base64Encode, btihFromMagnet, delugeAddFileBody, delugeAddMagnetBody, delugeConnectedBody, delugeConnectBody, delugeForceReannounceBody, delugeGetHostsBody, delugeLoginBody, delugeLoginTest, delugeSetConfigBody, delugeSetTrackersBody, delugeTorrentStatuses, delugeTorrentsStatusBody, getFirstHostId, importComplete, matchTorrentName, matchTorrentProgress, matchesDownload, matchesDownloadAny, matchesRequestDownload, matchesTorrentTitle, parseProxiedPath, parseTorrentStatuses, parseTorrentStatusesRich, pushRequest, slugify)
+import FMS.Modules.Requests.Janitor (StallAction(..), cooldownElapsed, stallAction)
 import FMS.Modules.Requests.Monad (MonadRequests (..), loadRequestSettingsIntoState, loadRequestsIntoState)
 import Data.Aeson.Types (parseEither)
 import FMS.Modules.Requests.Persistence (requestFromPersist, requestToPersist)
@@ -5208,6 +5209,25 @@ main = do
   check "m82 parseTorrentStatusesRich: missing keys skipped, defaults 0"
     (parseTorrentStatusesRich (case Aeson.decode (LBSC.pack "{\"abc\":{\"name\":\"X\",\"state\":\"Seeding\",\"progress\":100}}") of Just v -> v; Nothing -> Aeson.Null))
     [("X", "Seeding", 100.0, 0.0, 0, 0, 0.0, 0.0)]
+  -- milestone 110: one-shot announce loss (TorrentDay) -> force_reannounce the existing torrent
+  check "m110 delugeForceReannounceBody: method/params/id encoded (params is nested [[hash]])"
+    (LBSC.unpack (Aeson.encode (delugeForceReannounceBody 8 "abc123def456")))
+    "{\"id\":8,\"method\":\"core.force_reannounce\",\"params\":[[\"abc123def456\"]]}"
+  check "m110 delugeForceReannounceBody: id is the one given, hash stays a string in the inner list"
+    (let b = delugeForceReannounceBody 42 "ff00"
+         field k = case b of Aeson.Object o -> KeyMap.lookup (Key.fromText k) o; _ -> Nothing
+     in [ LBSC.unpack (Aeson.encode (field "id")), LBSC.unpack (Aeson.encode (field "params")) ])
+    [ "42", "[[\"ff00\"]]" ]
+  check "m110 stallAction: present+stalled -> ForceReannounce, absent+stalled -> Readd, healthy -> Nothing"
+    [ stallAction True True, stallAction False True, stallAction True False, stallAction False False ]
+    [ Just ForceReannounce, Just Readd, Nothing, Nothing ]
+  check "m110 cooldownElapsed: never acted -> True; inside 1800s -> False; at/after 1800s -> True"
+    (let t0 = UTCTime (fromGregorian 2026 1 1) 0
+     in [ cooldownElapsed HM.empty t0 "r1"
+        , cooldownElapsed (HM.fromList [("r1", t0)]) (addUTCTime 1799 t0) "r1"
+        , cooldownElapsed (HM.fromList [("r1", t0)]) (addUTCTime 1800 t0) "r1"
+        , cooldownElapsed (HM.fromList [("r1", t0)]) (addUTCTime 3600 t0) "r2" ])
+    [True, False, True, True]
 
   mPy83 <- findExecutable "python3"
   case mPy83 of

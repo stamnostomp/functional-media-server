@@ -22,6 +22,8 @@ module FMS.Modules.Requests.Push
   , delugeTorrentStatusesRich
   , btihFromMagnet
   , delugeReaddTorrent
+  , delugeForceReannounceBody
+  , delugeForceReannounce
   , getFirstHostId
   , delugeAddMagnetBody
   , delugeSetTrackersBody
@@ -666,6 +668,53 @@ btihFromMagnet mag =
       in if T.length h == 40 && T.all hex h then Just (T.toLower h) else Nothing
     _ -> Nothing
 
+-- | m110: Pure: Deluge core.force_reannounce body — @params@ is the NESTED
+-- list @[[hash]]@ (the method takes a list of info hashes); the id is given.
+delugeForceReannounceBody :: Int -> Text -> Value
+delugeForceReannounceBody rid hash =
+  object [ "method" .= ("core.force_reannounce" :: Text)
+         , "params" .= [[hash]]
+         , "id" .= rid ]
+
+-- | m110: force_reannounce an EXISTING torrent (no remove/re-add). Login,
+-- connect, re-assert client config, then core.force_reannounce [[hash]].
+-- The requests janitor calls this for a stalled torrent that still exists
+-- in deluge: TorrentDay's tracker hands out its full peer list only on the
+-- FIRST announce per (passkey, info_hash) per ~1800s window, so a re-add
+-- that loses the race gets an empty peer list — re-announcing the existing
+-- torrent does not burn that one-shot.
+delugeForceReannounce
+  :: Text       -- ^ deluge JSON-RPC url
+  -> Text       -- ^ deluge password
+  -> Text       -- ^ info hash (btih)
+  -> IO (Either String ())
+delugeForceReannounce delugeUrl delugePassword hash = do
+  eres <- try $ do
+    manager <- newManager (tlsManagerSettings
+      { managerResponseTimeout = responseTimeoutMicro 10000000 })
+    eLogin <- postJson manager delugeUrl Nothing (delugeLoginBody delugePassword 1)
+    case eLogin of
+      Left err -> pure (Left err)
+      Right (body, cookie) ->
+        case rpcResult body of
+          Just res | rpcResultOk (Just res) -> do
+            eHosts <- postJson manager delugeUrl cookie (delugeGetHostsBody 2)
+            case eHosts of
+              Left _ -> pure ()
+              Right (hbody, _) ->
+                case getFirstHostId hbody of
+                  Nothing -> pure ()
+                  Just hid -> do
+                    _ <- postJson manager delugeUrl cookie (delugeConnectBody (T.pack hid) 3)
+                    _ <- postJson manager delugeUrl cookie (delugeSetConfigBody 4)
+                    pure ()
+            _ <- postJson manager delugeUrl cookie (delugeForceReannounceBody 5 hash)
+            pure (Right ())
+          _ -> pure (Left "deluge auth.login failed")
+  case eres of
+    Left (e :: SomeException) -> pure (Left ("http failed: " ++ show e))
+    Right r                   -> pure r
+
 -- | m82: remove + re-add a stalled torrent (fresh peer state). Login,
 -- connect, re-assert client config, remove (keep data), re-add the magnet,
 -- attach the announce trackers, reannounce, resume. The janitor calls this
@@ -704,10 +753,7 @@ delugeReaddTorrent delugeUrl delugePassword downloadDir magnet hash trackers = d
                            , "id" .= (5 :: Int) ])
             _ <- postJson manager delugeUrl cookie (delugeAddMagnetBody magnet downloadDir trackers 6)
             _ <- postJson manager delugeUrl cookie (delugeSetTrackersBody hash trackers 7)
-            _ <- postJson manager delugeUrl cookie
-                   (object [ "method" .= ("core.force_reannounce" :: Text)
-                           , "params" .= [[hash]]
-                           , "id" .= (8 :: Int) ])
+            _ <- postJson manager delugeUrl cookie (delugeForceReannounceBody 8 hash)
             _ <- postJson manager delugeUrl cookie
                    (object [ "method" .= ("core.resume_torrent" :: Text)
                            , "params" .= [[hash]]

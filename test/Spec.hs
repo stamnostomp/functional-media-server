@@ -43,7 +43,7 @@ import System.Directory
 import System.Posix.Files (createSymbolicLink)
 import System.Process (createProcess, proc, terminateProcess, waitForProcess)
 import System.Exit (ExitCode(..), exitFailure)
-import System.FilePath ((</>), replaceExtension, takeFileName)
+import System.FilePath ((</>), replaceExtension, takeFileName, takeBaseName)
 
 import FMS.Core.Cli (parseCliArgs)
 import FMS.Core.Module (Module (..), Route (..), Segment (..), get, post)
@@ -726,8 +726,8 @@ main = do
       p1080 = "/movies/t1/Movie.2026.1080p.mkv"
       p2160 = "/movies/t2/Movie.2026.2160p.mkv"
   check "m106 both basenames normalize to the same version title"
-    (normalizeVersionTitle (T.pack (takeFileName p1080)))
-    (normalizeVersionTitle (T.pack (takeFileName p2160)))
+    (normalizeVersionTitle (T.pack (takeBaseName p1080)))
+    (normalizeVersionTitle (T.pack (takeBaseName p2160)))
   let groups106 = groupVersions [("1", p1080, 100), ("1", p2160, 200)]
   check "m106 groupVersions groups the two releases into ONE group" 1 (length groups106)
   let group106 = head groups106
@@ -3171,6 +3171,28 @@ main = do
     1 (length (groupVersions [("1", "/movies/torrent1/Movie.1080p.mkv",1),("1", "/movies/torrent2/Movie.2160p.mkv",1)]))
   check "groupVersions different years stay separate (different normalized titles)"
     2 (length (groupVersions [("1", "/movies/Movie.2020.1080p.mkv",1),("1", "/movies/Movie.2021.1080p.mkv",1)]))
+  -- m108: strip file extension before version-group key so .mp4/.mkv releases
+  -- of same movie group. Two .mp4 YCSE releases + one .mkv 2160p release
+  -- must form ONE group. The paths from .180: two .mp4 files merged into item 19
+  -- but the .mkv 2160p release stayed as separate item 21.
+  let ycse264  = "You.Can.See.Everything.2026.1080p.WEBRip.x264.AAC5.1-[YTS.GG]"
+      ycse265  = "You.Can.See.Everything.2026.1080p.WEBRip.x265.10bit.AAC5.1-[YTS.GG]"
+      ycse2160 = "You.Can.See.Everything.2026.2160p.4K.WEB.x265.10bit.AAC5.1-[YTS.GG]"
+  check "m108 .mp4 and .mkv releases of same movie form ONE group"
+    1
+    (length (groupVersions
+      [ ("1", "/dl/a/" ++ ycse264  ++ ".mp4", 2000)
+      , ("1", "/dl/b/" ++ ycse265  ++ ".mp4", 3000)
+      , ("1", "/dl/c/" ++ ycse2160 ++ ".mkv", 8000) ]))
+  check "m108 group is best-first [2160p.mkv, x265.mp4, x264.mp4]"
+    ["/dl/c/" ++ ycse2160 ++ ".mkv", "/dl/b/" ++ ycse265 ++ ".mp4", "/dl/a/" ++ ycse264 ++ ".mp4"]
+    (map fst (head (groupVersions
+      [ ("1", "/dl/a/" ++ ycse264  ++ ".mp4", 2000)
+      , ("1", "/dl/b/" ++ ycse265  ++ ".mp4", 3000)
+      , ("1", "/dl/c/" ++ ycse2160 ++ ".mkv", 8000) ])))
+  check "m108 extension never leaks into the key (normalizeVersionTitle applied to base name)"
+    "you can see everything 2026"
+    (normalizeVersionTitle (T.pack ycse2160))
   -- milestone 2e: photos/books are never multi-version grouped by the
   -- caller (only video/* goes into groupVersions -- FMS.Modules.Library.Monad);
   -- groupVersions itself groups whatever it is given, so simulate the

@@ -182,6 +182,20 @@ Dashboard (/dashboard, admin) -> TORRENTS tab -> DOWNLOAD CLIENT:
   the TRACKERS section; GENERATE SKIP INTRO button in OVERVIEW scans all
   items once.
 
+Note on TorrentDay indexers (m110): TorrentDay's tracker
+(=td.jumbohostpro.eu=, passkey in the announce URL) returns the FULL peer
+list only on the FIRST announce per (passkey, info_hash) per ~1800s
+(~30 min) window; later announces answer HTTP 200 "Announce OK" with an
+EMPTY peer list. If the server and the desktop share ONE TorrentDay
+account (the same cookie entry in =indexers.json=, whose cookie carries
+the passkey), they race for that one-shot and the loser — the server —
+gets 0 tracker peers and the torrent stalls at 0 real copies (DHT fake
+peers only). To avoid the race, give the SERVER its own TorrentDay
+account: a separate cookie/passkey entry in =indexers.json= (Dashboard ->
+INDEXERS) so the server announces with its own passkey. The janitor (m110)
+also force_reannounces an existing stalled torrent instead of re-adding it,
+so the server does not burn its one-shot on a re-add.
+
 * Checklist after first boot
 
 1. Sign in (admin + FMS_ADMIN_PASSWORD) at http://192.168.1.180:8080/

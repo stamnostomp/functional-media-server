@@ -7,17 +7,20 @@
 #   docker compose up -d
 #
 # Wiring: fms pushes magnets to deluge's web JSON-RPC at
-# http://deluge:8112/json over the shared compose network (service-name
+# http://gluetun:8112/json over the shared compose network (service-name
 # DNS). Both containers mount ./downloads at /downloads, and fms
 # registers /downloads as the "Downloads" library folder at boot, so
 # finished torrents auto-import into the library. The dashboard
 # /dashboard TORRENTS tab talks only to fms (fms proxies deluge);
-# port 8112 is published just for debugging the deluge web UI directly.
+# port 8112 is published only on gluetun for debugging the deluge web UI.
 #
-# m103: deluge's traffic exits via ProtonVPN through gluetun; the forwarded
-# peer port is read from ./var/gluetun/forwarded_port and must be set as
-# deluge's listen port (random_port off). SECURITY: only the peer port is
-# VPN-forwarded; 8112 (web UI, password) stays host/LAN only.
+# m104: deluge's traffic exits via ProtonVPN through gluetun; gluetun uses
+# WireGuard with port-forwarding enabled. The VPN-forwarded peer port is
+# read from ./var/gluetun/forwarded_port (container /gluetun/forwarded_port)
+# and must be set as deluge's listen port (random_port off). A host-side
+# deluge-port-sync.sh (systemd timer) watches the forwarded_port file and
+# pins deluge listen_ports via core.set_config + restart. TCP is
+# re-enabled (gluetun ProtonVPN NAT-PMP gives a WAN forwarded port).
 services:
   fms:
     image: functional-media-server:latest
@@ -33,24 +36,30 @@ services:
     environment:
       # FMS_ADMIN_PASSWORD=change-me   # bootstrap admin password (optional)
       FMS_SERVER_NAME: Functional Media Server
-      FMS_DELUGE_URL: http://127.0.0.1:8112/json
+      FMS_DELUGE_URL: http://gluetun:8112/json
       FMS_DELUGE_PASSWORD: deluge   # linuxserver default web password; change it in ./var/deluge and update here
       FMS_DOWNLOAD_DIR: /downloads
     restart: unless-stopped
   gluetun:
-    image: gluetun/gluetun:latest
+    image: qmcgaw/gluetun:latest
     cap_add: [NET_ADMIN]
     ports:
       - "8112:8112"
     volumes:
-      - ./var/gluetun:/tmp/gluetun
+      - ./var/gluetun:/gluetun
     environment:
       - VPN_SERVICE_PROVIDER=protonvpn
-      - VPN_TYPE=openvpn
-      - OPENVPN_USER=${PROTONVPN_USER:-}
-      - OPENVPN_PASSWORD=${PROTONVPN_PASSWORD:-}
+      - VPN_TYPE=wireguard
+      # WireGuard config from ProtonVPN .conf file - use conf2env.sh to generate these:
+      # WIREGUARD_PRIVATE_KEY, WIREGUARD_ADDRESSES, WIREGUARD_ALLOWED_IPS
+      # DO NOT set WIREGUARD_ENDPOINT_IP, WIREGUARD_ENDPOINT_PORT, or WIREGUARD_PUBLIC_KEY
+      # - gluetun selects the ProtonVPN server itself; setting them breaks NAT-PMP.
+      - WIREGUARD_PRIVATE_KEY=${WIREGUARD_PRIVATE_KEY:-}
+      - WIREGUARD_ADDRESSES=${WIREGUARD_ADDRESSES:-}
+      - WIREGUARD_ALLOWED_IPS=${WIREGUARD_ALLOWED_IPS:-0.0.0.0/0,::/0}
       - VPN_PORT_FORWARDING=on
-      - VPN_PORT_FORWARDING_STATUS_FILE=/tmp/gluetun/forwarded_port
+      - VPN_PORT_FORWARDING_STATUS_FILE=/gluetun/forwarded_port
+      - FIREWALL=on
     restart: unless-stopped
   deluge:
     image: lscr.io/linuxserver/deluge:latest

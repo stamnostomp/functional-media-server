@@ -75,33 +75,35 @@ docker compose up -d
 
 docker-compose.yml ships a =deluge= service
 (=lscr.io/linuxserver/deluge:latest=) on the same compose network as
-fms, so fms reaches the deluge-web JSON-RPC by service-name DNS at
-=http://deluge:8112/json= - no separate host-side deluge container.
+fms and gluetun, so fms reaches the deluge-web JSON-RPC via
+=http://gluetun:8112/json= (gluetun runs the deluge container on its
+network, and 8112 is published by gluetun only).
 
+- gluetun (qmcgaw/gluetun:latest) with --cap-add NET_ADMIN, -p 8112:8112,
+  -v ./var/gluetun:/gluetun, VPN_SERVICE_PROVIDER=protonvpn,
+  VPN_TYPE=wireguard, WIREGUARD_PRIVATE_KEY/WIREGUARD_ADDRESSES/
+  WIREGUARD_ALLOWED_IPS from the ProtonVPN WireGuard .conf (do NOT set
+  WIREGUARD_ENDPOINT_IP/ENDPOINT_PORT/PUBLIC_KEY - gluetun picks the
+  Proton server, setting them breaks NAT-PMP), VPN_PORT_FORWARDING=on,
+  VPN_PORT_FORWARDING_STATUS_FILE=/gluetun/forwarded_port, FIREWALL=on.
+- deluge runs with network_mode: "service:gluetun" (no ports of its own).
 - Shared volume: =./downloads:/downloads= mounted in BOTH services;
   deluge saves there and fms registers =/downloads= as the "Downloads"
   library folder at boot, so finished torrents auto-import.
-- fms environment: =FMS_DELUGE_URL=http://deluge:8112/json=,
+- fms environment: =FMS_DELUGE_URL=http://gluetun:8112/json=,
   =FMS_DELUGE_PASSWORD=deluge= (linuxserver default web password -
   change it in =./var/deluge= and update the compose file),
   =FMS_DOWNLOAD_DIR=/downloads=.
-- Ports: 8112 published only to debug the deluge web UI directly;
-  6881 tcp+udp for torrent peer traffic; 51413 tcp+udp (m102: the pinned
-  peer listen port, random_port off).
 - The dashboard /dashboard TORRENTS tab talks only to fms, which
   proxies deluge.
 
-m103 update: deluge's traffic is now routed through a gluetun VPN-gateway
-container running ProtonVPN with port-forwarding enabled. The gluetun service
-publishes 8112 (deluge web UI, host/LAN only) and forwards a peer port that
-is exposed via ProtonVPN's NAT. A watcher script
-=~/services/bin/deluge-port-sync.sh= (systemd timer) reads the forwarded
-port from =./var/gluetun/forwarded_port= and sets it in deluge via
-=core.set_config listen_ports=[port,port] random_port=false= then restarts
-deluge when it changes. SECURITY: only the peer port is VPN-forwarded;
-8112 (web UI, password) stays host/LAN only. Note: ProtonVPN Plus is
-required for port forwarding, and OpenVPN credentials must use the +pmp
-suffix.
+m104: deluge's traffic exits via ProtonVPN through gluetun with WireGuard.
+The VPN-forwarded peer port is read from ./var/gluetun/forwarded_port
+(container /gluetun/forwarded_port) and is pinned in deluge via a
+host-side deluge-port-sync.sh (systemd timer) that calls core.set_config
+listen_ports=[port,port] random_port=false. TCP is re-enabled because
+gluetun ProtonVPN NAT-PMP provides a WAN forwarded port. SECURITY: only the
+peer port is VPN-forwarded; 8112 (web UI, password) stays host/LAN only.
 
 * Deluge in a container (standalone, non-compose)
 
@@ -111,29 +113,32 @@ deluge watchdog (~/services/bin/deluge-watchdog.sh on .180) is
 superseded by the compose-managed deluge.
 
 This standalone deployment (Option A on .180) uses a gluetun VPN-gateway
-container with ProtonVPN. The plan: a gluetun container
-(=VPN_SERVICE_PROVIDER=protonvpn=, =VPN_PORT_FORWARDING=on=) with -p 8112:8112
-published; deluge runs with =--network container:gluetun=; a watcher script
+container with ProtonVPN WireGuard. The plan: a gluetun container
+(=VPN_SERVICE_PROVIDER=protonvpn=, =VPN_TYPE=wireguard=,
+=VPN_PORT_FORWARDING=on=, =VPN_PORT_FORWARDING_STATUS_FILE=/gluetun/forwarded_port=,
+=FIREWALL=on=) with -p 8112:8112 published and -v /path/var/gluetun:/gluetun;
+deluge runs with =--network container:gluetun=; a watcher script
 =~/services/bin/deluge-port-sync.sh= (systemd timer) reads the forwarded
-port from =~/services/functional-media-server/var/gluetun/forwarded_port=
-and RPC-sets deluge =listen_ports=[port,port] random_port=false= then
-restarts deluge when it changes. fms keeps
-=FMS_DELUGE_URL=http://127.0.0.1:8112/json= (8112 published by gluetun).
+port from =/path/var/gluetun/forwarded_port= and RPC-sets deluge
+=listen_ports=[port,port] random_port=false= then restarts deluge when
+it changes. fms keeps =FMS_DELUGE_URL=http://127.0.0.1:8112/json=.
 
 #+begin_src sh
 # Start gluetun (must be running before deluge)
 docker run -d --name gluetun \
   --cap-add NET_ADMIN \
   -p 8112:8112 \
-  -v /srv/functional-media-server/var/gluetun:/tmp/gluetun \
+  -v /srv/functional-media-server/var/gluetun:/gluetun \
   -e VPN_SERVICE_PROVIDER=protonvpn \
-  -e VPN_TYPE=openvpn \
-  -e OPENVPN_USER=<protonvpn-username>+pmp \
-  -e OPENVPN_PASSWORD=<protonvpn-password> \
+  -e VPN_TYPE=wireguard \
+  -e WIREGUARD_PRIVATE_KEY=<from-protonvpn-conf> \
+  -e WIREGUARD_ADDRESSES=<from-protonvpn-conf> \
+  -e WIREGUARD_ALLOWED_IPS=0.0.0.0/0,::/0 \
   -e VPN_PORT_FORWARDING=on \
-  -e VPN_PORT_FORWARDING_STATUS_FILE=/tmp/gluetun/forwarded_port \
+  -e VPN_PORT_FORWARDING_STATUS_FILE=/gluetun/forwarded_port \
+  -e FIREWALL=on \
   --restart unless-stopped \
-  gluetun/gluetun:latest
+  qmcgaw/gluetun:latest
 
 # Start deluge using gluetun's network
 docker run -d --name deluge \
@@ -147,26 +152,25 @@ docker run -d --name deluge \
 
 Web UI at http://192.168.1.180:8112 (default password =deluge=).
 
-m102 note: deluge is pinned to listen port 51413 (=random_port= off in
-its core config) and the container publishes 51413 tcp+udp;
-=networking.firewall.allowedTCPPorts=/=allowedUDPPorts= on the host
-accept 51413, so inbound peer connections can actually reach the daemon
-(previously random_port put it on a random high port that was never
-published). The upstream NAT blocks outbound TCP to 6881-6891, so peer
-traffic here only flows over uTP/UDP - fms therefore forces uTP-only on
-every push/poll via core.set_config (=enable_outgoing_tcp=false=,
-=enable_incoming_tcp=false=, =mixed_mode_algorithm=0=,
-=max_half_open_connections=10=). Note: the 51413 nixos-fw rules remain
-as the non-VPN fallback path.
+m102 update: with the NAT blocking outbound TCP to 6881-6891, deluge
+was pinned to listen port 51413 (random_port off) and the container
+published 51413 tcp+udp so inbound peer connections could reach the daemon.
+fms forced uTP-only on every push/poll via core.set_config
+(=enable_outgoing_tcp=false=, =enable_incoming_tcp=false=,
+=mixed_mode_algorithm=0=, =max_half_open_connections=10=). m104 supersedes
+this: under gluetun ProtonVPN with NAT-PMP, a WAN forwarded port is exposed
+via the VPN, and deluge-port-sync.sh pins deluge listen_ports to that
+forwarded port (from ./var/gluetun/forwarded_port). TCP is re-enabled.
+The 51413 nixos-fw rules remain as a non-VPN fallback path.
 
 * Wiring FMS -> Deluge (dashboard)
 
 Dashboard (/dashboard, admin) -> TORRENTS tab -> DOWNLOAD CLIENT:
 - Deluge URL: =http://127.0.0.1:8112/json= when FMS runs on the host
-  (Option A); =http://deluge:8112/json= when running under docker
-  compose (service-name DNS, see above); =http://192.168.1.180:8112/json=
-  when FMS itself is in a plain container (Option B) - the published
-  host port.
+  (Option A); =http://gluetun:8112/json= when running under docker
+  compose (service-name DNS, see above - gluetun publishes 8112 on the
+  compose network); =http://192.168.1.180:8112/json= when FMS itself is in
+  a plain container (Option B) - the published host port.
 - Password: =deluge= (linuxserver default) or the one set in /config.
 - Download dir: the path as seen by BOTH deluge and FMS. Mount the same
   host dir at the SAME path in both (e.g. /srv/downloads -> /downloads in
@@ -207,7 +211,8 @@ Dashboard (/dashboard, admin) -> TORRENTS tab -> DOWNLOAD CLIENT:
   =~/services/deluge/config:/config=, =/media/downloads:/downloads=.
 - Firewall: =networking.firewall.allowedTCPPorts = [ 8096 8112 51413 6881..6891 ]=
   and =allowedUDPPorts = [ 51413 6881..6891 ]= (deluge peer listen ports, m79;
-  m102 adds the pinned 51413)
+  under gluetun VPN the peer port is VPN-forwarded so the host only needs
+  8096/8112 open - 51413/6881-6891 remain as the non-VPN fallback path)
   added to
   /etc/nixos/configuration.nix; on this VM the rebuild's bootloader step
   aborts the switch, so the rules were also inserted at runtime

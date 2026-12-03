@@ -87,6 +87,7 @@ import FMS.Modules.Library.Scan
   , isCircular
   , imageExtensions
   , isMediaFile
+  , itemFromGroup
   , scanDirectory
   , isNfoFile
   , itemIdsForNfo
@@ -826,6 +827,52 @@ main = do
   check "m107 donor item B is gone from idToItem" Nothing mItemB107
   closeAcidState st107
   removeDirectoryRecursive acidDir107
+
+  -- m109: dedupe itemVersions (ordered nub) at every writer so the version
+  -- dropdown lists each version once.
+  -- Test 1: RekeyItem dedupes duplicates in the versions list.
+  let acidDir109a = "/tmp/fms-test-acid-109a"
+      p1080 = "/m/movie.1080p.mp4"
+      p2160 = "/m/movie.2160p.mp4"
+      dupVersions = [p1080, p2160, p1080]  -- p1080 appears twice
+  resetDir acidDir109a
+  createDirectoryIfMissing True acidDir109a
+  st109a <- openLocalStateFrom acidDir109a initialLibraryState
+  id109a <- update st109a (RegisterItem p1080 (testItem { itemPath = p1080 }))
+  rekeyed109a <- update st109a (RekeyItem p1080 p1080 dupVersions)
+  check "m109 RekeyItem with duplicated versions succeeds" True rekeyed109a
+  mItem109a <- query st109a (GetItemById id109a)
+  check "m109 RekeyItem stores deduped itemVersions (ordered nub: first occurrence kept)"
+    (Just [p1080, p2160]) (fmap itemVersions mItem109a)
+  closeAcidState st109a
+  removeDirectoryRecursive acidDir109a
+  -- Test 2: merge-pass scenario from m107/m108: pre-existing duplicate in donor's itemVersions
+  -- gets deduped when donor is merged into survivor via RekeyItem.
+  let acidDir109b = "/tmp/fms-test-acid-109b"
+      p1080b = "/m/movie.1080p.b.mp4"
+      p2160b = "/m/movie.2160p.b.mp4"
+      survivorPath = p2160b
+      donorPath = p1080b
+      allVersions109 = [p2160b, p1080b]
+      -- donor already has duplicates in its itemVersions
+      donorVers = [p1080b, p1080b]
+  resetDir acidDir109b
+  createDirectoryIfMissing True acidDir109b
+  st109b <- openLocalStateFrom acidDir109b initialLibraryState
+  id109s <- update st109b (RegisterItem survivorPath (testItem { itemPath = survivorPath }))
+  id109d <- update st109b (RegisterItem donorPath (testItem { itemPath = donorPath, itemVersions = donorVers }))
+  merged109 <- update st109b (RekeyItem survivorPath survivorPath allVersions109)
+  check "m109 merge RekeyItem succeeds" True merged109
+  removed109 <- update st109b (RemovePaths [donorPath])
+  check "m109 merge RemovePaths donor forgotten" 1 removed109
+  items109b <- query st109b GetAllItems
+  check "m109 merge leaves exactly one item" 1 (length items109b)
+  let mSurv109b = listToMaybe items109b
+  check "m109 merge survivor kept its original id" (Just id109s) (fmap itemId mSurv109b)
+  check "m109 merge survivor itemVersions has no duplicates"
+    (Just allVersions109) (fmap itemVersions mSurv109b)
+  closeAcidState st109b
+  removeDirectoryRecursive acidDir109b
 
   -- FMS.Core.Process (milestone 6a encoding bugfix): subprocess pipes are
   -- read as raw bytes and rendered with showBS, which maps one byte to

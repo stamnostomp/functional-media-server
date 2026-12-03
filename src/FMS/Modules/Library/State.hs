@@ -21,6 +21,7 @@ module FMS.Modules.Library.State
 import Control.Monad.Reader (ask)
 import Control.Monad.State (get, modify', put)
 import Data.Acid (Query, Update, makeAcidic)
+import Data.List (nub)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.SafeCopy (base, deriveSafeCopy)
@@ -153,7 +154,7 @@ rekeyItem oldPath newPath versions = do
         Just item -> do
           put st
             { pathToId = Map.insert newPath i (Map.delete oldPath (pathToId st))
-            , idToItem = Map.insert i item { itemPath = newPath, itemVersions = versions } (idToItem st)
+            , idToItem = Map.insert i item { itemPath = newPath, itemVersions = nub versions } (idToItem st)
             }
           pure True
 

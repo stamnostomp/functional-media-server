@@ -103,6 +103,7 @@ requestFromPersist = withObject "request" $ \o ->
     <*> o .:? "torrentState"
     <*> o .:? "seeds"         -- live-only; never written, tolerated on read
     <*> o .:? "peers"         -- live-only; never written, tolerated on read
+    <*> o .:? "realCopies"    -- live-only; never written, tolerated on read
 
 -- | Load the persisted download-client settings
 -- (@stateDir/requests-settings.json@). A missing or unreadable file yields

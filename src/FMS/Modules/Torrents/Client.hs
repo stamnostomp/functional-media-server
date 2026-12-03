@@ -62,7 +62,7 @@ torrentsStatusKeys :: [Text]
 torrentsStatusKeys =
   [ "name", "state", "progress", "download_payload_rate", "upload_payload_rate"
   , "num_seeds", "num_peers", "total_seeds", "total_peers", "total_size", "total_downloaded", "eta"
-  , "save_path", "ratio" ]
+  , "save_path", "ratio", "distributed_copies", "total_done" ]
 
 -- | Pure: Deluge core.get_torrents_status body asking for exactly
 -- 'torrentsStatusKeys' of every torrent.
@@ -99,6 +99,8 @@ torrentFrom tid to = Torrent
   , torrentEta          = numField "eta"
   , torrentRatio        = numField "ratio"
   , torrentSavePath     = textField "save_path"
+  , torrentCopies       = numField "distributed_copies"
+  , torrentDone         = numField "total_done"
   }
   where
     textField k = case KeyMap.lookup (Key.fromText k) to of

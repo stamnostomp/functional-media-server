@@ -217,37 +217,46 @@ scanFoldersAndApply folders follow = do
         pathToGroup = Map.fromList [ (p, g) | g <- videoGroups, (p, _) <- g ]
         primarySet  = Map.fromList [ (p, ()) | (p, _, _) <- scanList ]
     existingItems0 <- withAcid (`query` GetAllItems)
-    -- Legacy-duplicate merge pass (m106): when a removed/legacy singleton item
-    -- (itemVersions == []) has a path that is a member of a surviving scanned group,
-    -- MERGE it into the surviving primary item via RekeyItem + RemovePaths on the donor.
-    -- This handles the case where the previous scans created separate items for
-    -- releases in different subdirectories, and now we want to merge them into one.
+    -- Legacy-duplicate merge pass (m106, generalized in m107): when an existing
+    -- item's paths (itemPath ++ itemVersions) are ALL members of ONE surviving
+    -- scanned group, MERGE it into the surviving primary item via
+    -- RekeyItem primary primary allVersions + RemovePaths on the donor's paths.
+    -- m107: this now applies REGARDLESS of the donor's current itemVersions --
+    -- a live donor may already carry a non-empty version list (e.g. 2 versions),
+    -- which the m106 itemVersions == [] guard used to skip. This handles the
+    -- case where previous scans created separate items for releases in
+    -- different subdirectories, and now we want to merge them into one.
     _ <- forM existingItems0 $ \legacyItem -> do
-      when (null (itemVersions legacyItem) && not (Map.member (itemPath legacyItem) primarySet)) $ do
-        -- This legacy item is a singleton that's not in the new primary set
-        -- Check if its path is a member of any surviving group
-        case Map.lookup (itemPath legacyItem) pathToGroup of
-          Just survivingGroup -> do
-            let survivingPrimary = primaryOf survivingGroup
-                allVersions = groupPaths survivingGroup
-                legacyPath = itemPath legacyItem
-                -- Only merge if the legacy path is NOT already the primary of its group
-                -- (that would be a promotion case handled below)
-            when (legacyPath /= survivingPrimary) $ do
+      let donorPaths = itemPath legacyItem : itemVersions legacyItem
+      -- all donor paths must resolve to the SAME surviving group
+      case mapM (\p -> Map.lookup p pathToGroup) donorPaths of
+        Just (g0 : gs)
+          | all (\g -> primaryOf g == primaryOf g0) (g0 : gs)
+          , itemPath legacyItem /= primaryOf g0 -> do
+              -- the donor is not the survivor itself (a primary of its own
+              -- group is the survivor and is handled by the refresh pass below)
+              let survivingPrimary = primaryOf g0
+                  allVersions = groupPaths g0
+                  removable = filter (/= survivingPrimary) donorPaths
               mSurvivingId <- withAcid (`query` GetIdByPath survivingPrimary)
               case mSurvivingId of
                 Just _survivingId -> do
-                  -- Merge the legacy item into the surviving primary:
+                  -- Merge the donor into the surviving primary:
                   -- set the SURVIVOR's version list (rekey to its own path --
                   -- rekeyItem handles oldPath == newPath gracefully), then
                   -- delete the donor item entirely. Rekeying the donor onto
                   -- the survivor's path instead would clobber
                   -- pathToId[survivingPrimary] and leave two items at one path.
                   _ <- withAcid (`update` RekeyItem survivingPrimary survivingPrimary allVersions)
-                  _ <- withAcid (`update` RemovePaths [legacyPath])
+                  _ <- withAcid (`update` RemovePaths removable)
                   pure ()
-                Nothing -> pure () -- surviving primary not registered yet, will be handled below
-          _ -> pure () -- legacy path not in any surviving group
+                Nothing -> do
+                  -- surviving primary not registered yet: the group will be
+                  -- registered fresh (with all versions) below -- just drop
+                  -- the donor's paths/items so no duplicate remains.
+                  _ <- withAcid (`update` RemovePaths removable)
+                  pure ()
+        _ -> pure () -- donor paths not all in one surviving group
 
     -- promotion pass: a removed primary whose group still has surviving
     -- files is re-keyed to the group's new primary (same item id)

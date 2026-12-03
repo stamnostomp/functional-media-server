@@ -13,11 +13,17 @@
 # finished torrents auto-import into the library. The dashboard
 # /dashboard TORRENTS tab talks only to fms (fms proxies deluge);
 # port 8112 is published just for debugging the deluge web UI directly.
+#
+# m103: deluge's traffic exits via ProtonVPN through gluetun; the forwarded
+# peer port is read from ./var/gluetun/forwarded_port and must be set as
+# deluge's listen port (random_port off). SECURITY: only the peer port is
+# VPN-forwarded; 8112 (web UI, password) stays host/LAN only.
 services:
   fms:
     image: functional-media-server:latest
     depends_on:
       - deluge
+      - gluetun
     ports:
       - "8096:8096"
     volumes:
@@ -27,18 +33,28 @@ services:
     environment:
       # FMS_ADMIN_PASSWORD=change-me   # bootstrap admin password (optional)
       FMS_SERVER_NAME: Functional Media Server
-      FMS_DELUGE_URL: http://deluge:8112/json
+      FMS_DELUGE_URL: http://127.0.0.1:8112/json
       FMS_DELUGE_PASSWORD: deluge   # linuxserver default web password; change it in ./var/deluge and update here
       FMS_DOWNLOAD_DIR: /downloads
     restart: unless-stopped
+  gluetun:
+    image: gluetun/gluetun:latest
+    cap_add: [NET_ADMIN]
+    ports:
+      - "8112:8112"
+    volumes:
+      - ./var/gluetun:/tmp/gluetun
+    environment:
+      - VPN_SERVICE_PROVIDER=protonvpn
+      - VPN_TYPE=openvpn
+      - OPENVPN_USER=${PROTONVPN_USER:-}
+      - OPENVPN_PASSWORD=${PROTONVPN_PASSWORD:-}
+      - VPN_PORT_FORWARDING=on
+      - VPN_PORT_FORWARDING_STATUS_FILE=/tmp/gluetun/forwarded_port
+    restart: unless-stopped
   deluge:
     image: lscr.io/linuxserver/deluge:latest
-    ports:
-      - "8112:8112"          # optional: direct deluge web ui for debugging only
-      - "6881:6881"           # torrent traffic (tcp+udp)
-      - "6881:6881/udp"
-      - "51413:51413"         # m102: pinned peer listen port (random_port off), tcp+udp
-      - "51413:51413/udp"
+    network_mode: "service:gluetun"
     volumes:
       - ./downloads:/downloads
       - ./var/deluge:/config

@@ -91,6 +91,18 @@ fms, so fms reaches the deluge-web JSON-RPC by service-name DNS at
 - The dashboard /dashboard TORRENTS tab talks only to fms, which
   proxies deluge.
 
+m103 update: deluge's traffic is now routed through a gluetun VPN-gateway
+container running ProtonVPN with port-forwarding enabled. The gluetun service
+publishes 8112 (deluge web UI, host/LAN only) and forwards a peer port that
+is exposed via ProtonVPN's NAT. A watcher script
+=~/services/bin/deluge-port-sync.sh= (systemd timer) reads the forwarded
+port from =./var/gluetun/forwarded_port= and sets it in deluge via
+=core.set_config listen_ports=[port,port] random_port=false= then restarts
+deluge when it changes. SECURITY: only the peer port is VPN-forwarded;
+8112 (web UI, password) stays host/LAN only. Note: ProtonVPN Plus is
+required for port forwarding, and OpenVPN credentials must use the +pmp
+suffix.
+
 * Deluge in a container (standalone, non-compose)
 
 Only needed when fms does NOT run under docker compose - compose now
@@ -98,14 +110,37 @@ ships its own deluge sibling service (see above), and the host-side
 deluge watchdog (~/services/bin/deluge-watchdog.sh on .180) is
 superseded by the compose-managed deluge.
 
+This standalone deployment (Option A on .180) uses a gluetun VPN-gateway
+container with ProtonVPN. The plan: a gluetun container
+(=VPN_SERVICE_PROVIDER=protonvpn=, =VPN_PORT_FORWARDING=on=) with -p 8112:8112
+published; deluge runs with =--network container:gluetun=; a watcher script
+=~/services/bin/deluge-port-sync.sh= (systemd timer) reads the forwarded
+port from =~/services/functional-media-server/var/gluetun/forwarded_port=
+and RPC-sets deluge =listen_ports=[port,port] random_port=false= then
+restarts deluge when it changes. fms keeps
+=FMS_DELUGE_URL=http://127.0.0.1:8112/json= (8112 published by gluetun).
+
 #+begin_src sh
-docker run -d --name deluge \
+# Start gluetun (must be running before deluge)
+docker run -d --name gluetun \
+  --cap-add NET_ADMIN \
   -p 8112:8112 \
-  -p 51413:51413 \
-  -p 51413:51413/udp \
-  -e PUID=$(id -u) -e PGID=$(id -g) \
+  -v /srv/functional-media-server/var/gluetun:/tmp/gluetun \
+  -e VPN_SERVICE_PROVIDER=protonvpn \
+  -e VPN_TYPE=openvpn \
+  -e OPENVPN_USER=<protonvpn-username>+pmp \
+  -e OPENVPN_PASSWORD=<protonvpn-password> \
+  -e VPN_PORT_FORWARDING=on \
+  -e VPN_PORT_FORWARDING_STATUS_FILE=/tmp/gluetun/forwarded_port \
+  --restart unless-stopped \
+  gluetun/gluetun:latest
+
+# Start deluge using gluetun's network
+docker run -d --name deluge \
+  --network container:gluetun \
   -v /srv/deluge/config:/config \
   -v /srv/downloads:/downloads \
+  -e PUID=$(id -u) -e PGID=$(id -g) \
   --restart unless-stopped \
   linuxserver/deluge:latest
 #+end_src
@@ -121,7 +156,8 @@ published). The upstream NAT blocks outbound TCP to 6881-6891, so peer
 traffic here only flows over uTP/UDP - fms therefore forces uTP-only on
 every push/poll via core.set_config (=enable_outgoing_tcp=false=,
 =enable_incoming_tcp=false=, =mixed_mode_algorithm=0=,
-=max_half_open_connections=10=).
+=max_half_open_connections=10=). Note: the 51413 nixos-fw rules remain
+as the non-VPN fallback path.
 
 * Wiring FMS -> Deluge (dashboard)
 

@@ -43,7 +43,7 @@ import System.Directory
 import System.Posix.Files (createSymbolicLink)
 import System.Process (createProcess, proc, terminateProcess, waitForProcess)
 import System.Exit (ExitCode(..), exitFailure)
-import System.FilePath ((</>), replaceExtension)
+import System.FilePath ((</>), replaceExtension, takeFileName)
 
 import FMS.Core.Cli (parseCliArgs)
 import FMS.Core.Module (Module (..), Route (..), Segment (..), get, post)
@@ -167,6 +167,7 @@ import FMS.Modules.Library.State
   , ListPaths(..)
   , ReclassifyItem(..)
   , RegisterItem(..)
+  , RekeyItem(..)
   , RemovePaths(..)
   , UpdateItemMeta(..)
   , initialLibraryState
@@ -717,6 +718,52 @@ main = do
   nope <- update st46 (ReclassifyItem "/nope.mkv" "Movie" Nothing Nothing Nothing)
   check "m46 ReclassifyItem unknown path is a no-op" False nope
   closeAcidState st46
+  -- m106 regression: merging a legacy duplicate into the surviving primary
+  -- must NOT clobber the survivor's id. Two singleton items whose basenames
+  -- share normalizeVersionTitle (different subdirs) form one version group;
+  -- the merge is RekeyItem primary primary allVersions + RemovePaths [legacy].
+  let acidDir106 = "/tmp/fms-test-acid-106"
+      p1080 = "/movies/t1/Movie.2026.1080p.mkv"
+      p2160 = "/movies/t2/Movie.2026.2160p.mkv"
+  check "m106 both basenames normalize to the same version title"
+    (normalizeVersionTitle (T.pack (takeFileName p1080)))
+    (normalizeVersionTitle (T.pack (takeFileName p2160)))
+  let groups106 = groupVersions [("1", p1080, 100), ("1", p2160, 200)]
+  check "m106 groupVersions groups the two releases into ONE group" 1 (length groups106)
+  let group106 = head groups106
+      allVersions106 = map fst group106          -- best first
+      primary106 = case group106 of ((p, _) : _) -> p; [] -> ""
+  check "m106 group is sorted best-first (2160p primary)"
+    [p2160, p1080] allVersions106
+  resetDir acidDir106
+  createDirectoryIfMissing True acidDir106
+  st106 <- openLocalStateFrom acidDir106 initialLibraryState
+  primaryId106 <- update st106 (RegisterItem primary106 (testItem { itemPath = primary106 }))
+  let legacyPath106 = allVersions106 !! 1
+  legacyId106 <- update st106 (RegisterItem legacyPath106 (testItem { itemPath = legacyPath106 }))
+  check "m106 both singletons registered with distinct ids" True (primaryId106 /= legacyId106)
+  -- the fixed merge sequence (as in Library/Monad.hs): set the SURVIVOR's
+  -- versions via a self-rekey, then delete the donor entirely
+  rekeyed106 <- update st106 (RekeyItem primary106 primary106 allVersions106)
+  check "m106 RekeyItem self-rekey on the survivor succeeds" True rekeyed106
+  removed106 <- update st106 (RemovePaths [legacyPath106])
+  check "m106 RemovePaths deletes the donor path" 1 removed106
+  items106 <- query st106 GetAllItems
+  check "m106 exactly ONE item remains after the merge" 1 (length items106)
+  let mOnly106 = listToMaybe items106
+  check "m106 survivor kept its ORIGINAL id (not clobbered by the donor)"
+    (Just primaryId106) (fmap itemId mOnly106)
+  mPrimaryId106 <- query st106 (GetIdByPath primary106)
+  check "m106 pathToId maps the primary path to the survivor's id"
+    (Just primaryId106) mPrimaryId106
+  mLegacyId106 <- query st106 (GetIdByPath legacyPath106)
+  check "m106 donor path is gone from pathToId" Nothing mLegacyId106
+  mDonor106 <- query st106 (GetItemById legacyId106)
+  check "m106 donor item is gone from idToItem" Nothing mDonor106
+  check "m106 itemVersions holds both paths best-first"
+    (Just allVersions106) (fmap itemVersions mOnly106)
+  closeAcidState st106
+  removeDirectoryRecursive acidDir106
   removeDirectoryRecursive acidDir
 
   -- FMS.Core.Process (milestone 6a encoding bugfix): subprocess pipes are

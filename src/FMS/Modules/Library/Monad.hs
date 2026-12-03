@@ -236,10 +236,14 @@ scanFoldersAndApply folders follow = do
             when (legacyPath /= survivingPrimary) $ do
               mSurvivingId <- withAcid (`query` GetIdByPath survivingPrimary)
               case mSurvivingId of
-                Just survivingId -> do
-                  -- Merge the legacy item into the surviving primary
-                  _ <- withAcid (`update` RekeyItem legacyPath survivingPrimary allVersions)
-                  -- Remove the legacy path from the path->id mapping
+                Just _survivingId -> do
+                  -- Merge the legacy item into the surviving primary:
+                  -- set the SURVIVOR's version list (rekey to its own path --
+                  -- rekeyItem handles oldPath == newPath gracefully), then
+                  -- delete the donor item entirely. Rekeying the donor onto
+                  -- the survivor's path instead would clobber
+                  -- pathToId[survivingPrimary] and leave two items at one path.
+                  _ <- withAcid (`update` RekeyItem survivingPrimary survivingPrimary allVersions)
                   _ <- withAcid (`update` RemovePaths [legacyPath])
                   pure ()
                 Nothing -> pure () -- surviving primary not registered yet, will be handled below

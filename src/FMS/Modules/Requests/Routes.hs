@@ -287,9 +287,9 @@ fromMaybe' _ (Just x) = x
 
 -- | m38: fetch live Deluge torrent statuses ONCE per read (shared by
 -- 'markImported' and 'attachLiveProgress'); graceful [] on any failure.
--- Rich 6-tuples (name, state, progress, rate, seeds, peers) -- the 4-tuple
--- consumers project with 'basicStatuses'.
-fetchTorrentStatuses :: AppM (Either String [(Text, Text, Double, Double, Int, Int)])
+-- Rich 8-tuples (name, state, progress, rate, seeds, peers, distributed_copies, total_done) -- the
+-- 4-tuple consumers project with 'basicStatuses'.
+fetchTorrentStatuses :: AppM (Either String [(Text, Text, Double, Double, Int, Int, Double, Double)])
 fetchTorrentStatuses = do
   s <- getRequestSettings
   est <- liftIO (delugeTorrentStatusesRich (rsDelugeUrl s) (rsDelugePassword s))
@@ -302,22 +302,22 @@ fetchTorrentStatuses = do
 -- | Projection of the rich status list down to the 4-tuple
 -- @(name, state, progress, rate)@ shape the file-matching / import-complete
 -- consumers ('markImported', 'importComplete', 'matchTorrentName', ...) use.
-basicStatuses :: [(Text, Text, Double, Double, Int, Int)] -> [(Text, Text, Double, Double)]
-basicStatuses = map (\(n, s, p, r, _, _) -> (n, s, p, r))
+basicStatuses :: [(Text, Text, Double, Double, Int, Int, Double, Double)] -> [(Text, Text, Double, Double)]
+basicStatuses = map (\(n, s, p, r, _, _, _, _) -> (n, s, p, r))
 
--- | m37: fill live Deluge progress/state/seeds/peers onto requests whose
+-- | m37: fill live Deluge progress/state/seeds/peers/copies onto requests whose
 -- title/release matches a live torrent by querying the Deluge web API
 -- (core.get_torrents_status) with the effective settings. m50: ANY request
 -- status is filled (not only Downloading), so an Imported-but-still-seeding
 -- torrent keeps Progress 100 / TorrentState Seeding. Failure-graceful: on
 -- any error the fields stay Nothing (null).
-attachLiveProgress :: [(Text, Text, Double, Double, Int, Int)] -> [Request] -> [Request]
+attachLiveProgress :: [(Text, Text, Double, Double, Int, Int, Double, Double)] -> [Request] -> [Request]
 attachLiveProgress statuses reqs = map (fillOne statuses) reqs
   where
     fillOne sts r = case matchRich (reqTitle r) (reqSourceRelease r) sts of
-      Just (_name, st, p, _rate, seeds, peers) ->
+      Just (_name, st, p, _rate, seeds, peers, copies, _done) ->
         r { reqProgress = Just p, reqTorrentState = Just st
-          , reqSeeds = Just seeds, reqPeers = Just peers }
+          , reqSeeds = Just seeds, reqPeers = Just peers, reqRealCopies = Just copies }
       Nothing -> r
     -- same normalized equality/containment rule as the janitor's matchRich
     -- (Janitor is not imported here to avoid a module cycle; the rule lives
@@ -327,7 +327,7 @@ attachLiveProgress statuses reqs = map (fillOne statuses) reqs
         (t : _) -> Just t
         []      -> Nothing
       where
-        matchesOne (name, _, _, _, _, _) = matchesTorrentTitle title mRelease name
+        matchesOne (name, _, _, _, _, _, _, _) = matchesTorrentTitle title mRelease name
 
 -- | @GET /Requests@ -> @{\"Requests\": [...], \"TotalRecordCount\": n}@.
 -- Non-admins see only their own requests; admins see all. The optional
@@ -448,6 +448,7 @@ createRequestHandler _captures req = do
             , reqTorrentState = Nothing  -- m37: live-only, filled on read
             , reqSeeds = Nothing         -- live-only, filled on read
             , reqPeers = Nothing         -- live-only, filled on read
+            , reqRealCopies = Nothing    -- live-only, filled on read
             }
       _ <- insertRequest r0
       -- m20b: auto-approved requests are pushed immediately

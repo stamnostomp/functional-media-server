@@ -83,15 +83,15 @@ recoverOne
   :: RequestSettings
   -> FilePath
   -> [Text]
-  -> [(Text, Text, Double, Double, Int, Int)]
+  -> [(Text, Text, Double, Double, Int, Int, Double, Double)]
   -> IORef (HashMap Text UTCTime)
   -> UTCTime
   -> Request
   -> AppM ()
 recoverOne s dir trackers sts ref now r =
   case matchRich (reqTitle r) (reqSourceRelease r) sts of
-    Just (_name, _state, prog, _rate, seeds, _peers)
-      | prog < stalledProgress && seeds == 0 ->
+    Just (_name, _state, prog, _rate, seeds, _peers, copies, _done)
+      | prog < stalledProgress && (seeds == 0 || copies == 0) ->
           tryReadd s dir trackers ref now r
     _ -> pure ()
 
@@ -111,17 +111,17 @@ tryReadd s dir trackers ref now r = do
             logWarn ("requests janitor: re-add failed for " <> reqTitle r <> ": " <> T.pack err)
       _ -> pure ()
 
--- | m82: match a request against the rich status list (same normalized
--- equality/containment rule as matchTorrentProgress, on 6-tuples).
+-- | m82/m105: match a request against the rich status list (same normalized
+-- equality/containment rule as matchTorrentProgress, on 8-tuples).
 matchRich
   :: Text
   -> Maybe Text
-  -> [(Text, Text, Double, Double, Int, Int)]
-  -> Maybe (Text, Text, Double, Double, Int, Int)
+  -> [(Text, Text, Double, Double, Int, Int, Double, Double)]
+  -> Maybe (Text, Text, Double, Double, Int, Int, Double, Double)
 matchRich title mRelease torrents =
   case filter matchesOne torrents of
     (t : _) -> Just t
     []      -> Nothing
   where
-    matchesOne (name, _st, _prog, _rate, _seeds, _peers) =
+    matchesOne (name, _st, _prog, _rate, _seeds, _peers, _copies, _done) =
       matchesTorrentTitle title mRelease name

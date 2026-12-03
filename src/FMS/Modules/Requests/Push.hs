@@ -591,14 +591,14 @@ delugeTorrentsStatusRichBody :: Int -> Value
 delugeTorrentsStatusRichBody rid =
   object [ "method" .= ("core.get_torrents_status" :: Text)
          , "params" .= [ object []
-                       , Aeson.toJSON (["name", "state", "progress", "download_payload_rate", "num_seeds", "num_peers"] :: [Text]) ]
+                       , Aeson.toJSON (["name", "state", "progress", "download_payload_rate", "num_seeds", "num_peers", "distributed_copies", "total_done"] :: [Text]) ]
          , "id" .= rid ]
 
--- | m82: parse the rich status object into
--- @(name, state, progress 0-100, rate, num_seeds, num_peers)@.
-parseTorrentStatusesRich :: Aeson.Value -> [(Text, Text, Double, Double, Int, Int)]
+-- | m82/m105: parse the rich status object into
+-- @(name, state, progress 0-100, rate, num_seeds, num_peers, distributed_copies, total_done)@.
+parseTorrentStatusesRich :: Aeson.Value -> [(Text, Text, Double, Double, Int, Int, Double, Double)]
 parseTorrentStatusesRich (Aeson.Object o) =
-  [ (name, state, prog, rate, seeds, peers)
+  [ (name, state, prog, rate, seeds, peers, copies, done)
   | Aeson.Object to <- KeyMap.elems o
   , Just (Aeson.String name)  <- [KeyMap.lookup (Key.fromText "name") to]
   , Just (Aeson.String state) <- [KeyMap.lookup (Key.fromText "state") to]
@@ -606,6 +606,8 @@ parseTorrentStatusesRich (Aeson.Object o) =
   , let rate  = fromMaybe0 (numField "download_payload_rate" to)
         seeds = fromMaybeI0 (intField "num_seeds" to)
         peers = fromMaybeI0 (intField "num_peers" to)
+        copies = fromMaybe0 (numField "distributed_copies" to)
+        done  = fromMaybe0 (numField "total_done" to)
   ]
   where
     numField k m = case KeyMap.lookup (Key.fromText k) m of
@@ -620,8 +622,8 @@ parseTorrentStatusesRich (Aeson.Object o) =
     fromMaybeI0 Nothing  = 0
 parseTorrentStatusesRich _ = []
 
--- | m82: like 'delugeTorrentStatuses' but returns the rich 6-tuple.
-delugeTorrentStatusesRich :: Text -> Text -> IO (Either String [(Text, Text, Double, Double, Int, Int)])
+-- | m82/m105: like 'delugeTorrentStatuses' but returns the rich 8-tuple.
+delugeTorrentStatusesRich :: Text -> Text -> IO (Either String [(Text, Text, Double, Double, Int, Int, Double, Double)])
 delugeTorrentStatusesRich delugeUrl delugePassword = do
   eres <- try $ do
     manager <- newManager (tlsManagerSettings

@@ -91,6 +91,7 @@ data Request = Request
   , reqTorrentState :: !(Maybe Text)   -- ^ m37: live Deluge torrent state (not persisted; filled on read)
   , reqSeeds        :: !(Maybe Int)    -- ^ live Deluge connected seeds (not persisted; filled on read)
   , reqPeers        :: !(Maybe Int)    -- ^ live Deluge connected peers (not persisted; filled on read)
+  , reqRealCopies   :: !(Maybe Double) -- ^ live Deluge distributed copies (not persisted; filled on read)
   } deriving (Eq, Show)
 
 -- | API JSON (PascalCase keys, the API convention).
@@ -122,6 +123,7 @@ instance ToJSON Request where
     , "TorrentState" .= reqTorrentState r  -- m37: live-only
     , "Seeds"        .= reqSeeds r         -- live-only
     , "Peers"        .= reqPeers r         -- live-only
+    , "RealCopies"   .= reqRealCopies r    -- live-only
     ]
 
 instance FromJSON Request where
@@ -153,6 +155,7 @@ instance FromJSON Request where
       <*> o .:? "TorrentState"
       <*> o .:? "Seeds"         -- live-only
       <*> o .:? "Peers"         -- live-only
+      <*> o .:? "RealCopies"    -- live-only
 
 -- | Pure: normalize a title for duplicate detection -- lowercase, keep
 -- alphanumerics only (everything else becomes a space), collapse and

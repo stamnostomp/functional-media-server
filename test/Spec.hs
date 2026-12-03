@@ -4104,7 +4104,8 @@ main = do
         , reqSourceUrl = Nothing, reqMagnet = Nothing, reqDownloadUrl = Nothing
         , reqCreatedAt = reqT0, reqUpdatedAt = reqT0
         , reqApprovedBy = Nothing, reqError = Nothing, reqDownloadDir = Nothing
-        , reqProgress = Nothing, reqTorrentState = Nothing, reqSeeds = Nothing, reqPeers = Nothing }
+        , reqProgress = Nothing, reqTorrentState = Nothing, reqSeeds = Nothing, reqPeers = Nothing
+        , reqRealCopies = Nothing }
       reqT0 = UTCTime (fromGregorian 2026 1 1) 0
   check "duplicateOf: active match, rejected ignored, other title no"
     [ fmap reqId (duplicateOf "The Matrix" [mkReq "the matrix" Pending])
@@ -4119,7 +4120,7 @@ main = do
   check "Request ToJSON: PascalCase API keys"
     reqKeys
     [ "ApprovedBy", "CreatedAt", "DownloadDir", "DownloadUrl", "Episode", "Error", "Id", "Magnet"
-    , "MediaType", "Peers", "Progress", "Query", "Season", "Seeds", "SizeBytes", "SourceIndexer", "SourceRelease", "SourceUrl"
+    , "MediaType", "Peers", "Progress", "Query", "RealCopies", "Season", "Seeds", "SizeBytes", "SourceIndexer", "SourceRelease", "SourceUrl"
     , "Status", "Title", "TmdbId", "TorrentState", "UpdatedAt", "UserId", "UserName", "Year" ]
   check "Request JSON roundtrip (PascalCase)"
     [ Aeson.decode (Aeson.encode (mkReq "Dune" Downloading)) == Just (mkReq "Dune" Downloading) ]
@@ -4453,7 +4454,8 @@ main = do
         , "{\"name\":\"Full Torrent\",\"state\":\"Seeding\",\"progress\":100.0,"
         , "\"download_payload_rate\":0,\"upload_payload_rate\":2048,"
         , "\"num_seeds\":7,\"num_peers\":3,\"total_seeds\":2789,\"total_peers\":542,\"total_size\":1073741824,"
-        , "\"total_downloaded\":1073741824,\"eta\":0,\"ratio\":1.5,\"save_path\":\"/dl\"},"
+        , "\"total_downloaded\":1073741824,\"eta\":0,\"ratio\":1.5,\"save_path\":\"/dl\","
+        , "\"distributed_copies\":2789.0,\"total_done\":536870912.0},"
         , "\"bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222\":{\"name\":\"Sparse\"}}"
         ])
       tFull = Torrent
@@ -4463,7 +4465,8 @@ main = do
         , torrentSeeds = 7, torrentPeers = 3, torrentTotalSeeds = 2789, torrentTotalPeers = 542
         , torrentTotalSize = 1073741824
         , torrentDownloaded = 1073741824, torrentEta = 0, torrentRatio = 1.5
-        , torrentSavePath = "/dl" }
+        , torrentSavePath = "/dl"
+        , torrentCopies = 2789.0, torrentDone = 536870912.0 }
       tSparse = Torrent
         { torrentId = "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222"
         , torrentName = "Sparse", torrentState = ""
@@ -4471,7 +4474,8 @@ main = do
         , torrentSeeds = 0, torrentPeers = 0, torrentTotalSeeds = 0, torrentTotalPeers = 0
         , torrentTotalSize = 0
         , torrentDownloaded = 0, torrentEta = 0, torrentRatio = 0
-        , torrentSavePath = "" }
+        , torrentSavePath = ""
+        , torrentCopies = 0, torrentDone = 0 }
       parsedT = case Aeson.decode torrSample of
         Just v  -> sortOn torrentId (parseTorrents v)
         Nothing -> []
@@ -4480,7 +4484,7 @@ main = do
   check "parseTorrents: non-object result -> []"
     (parseTorrents (Aeson.String "nope")) []
   let encKeys = BSC.unpack (LBS.toStrict (Aeson.encode (torrentsStatusBody 4)))
-      pinnedParams = "\"params\":[{},[\"name\",\"state\",\"progress\",\"download_payload_rate\",\"upload_payload_rate\",\"num_seeds\",\"num_peers\",\"total_seeds\",\"total_peers\",\"total_size\",\"total_downloaded\",\"eta\",\"save_path\",\"ratio\"]]"
+      pinnedParams = "\"params\":[{},[\"name\",\"state\",\"progress\",\"download_payload_rate\",\"upload_payload_rate\",\"num_seeds\",\"num_peers\",\"total_seeds\",\"total_peers\",\"total_size\",\"total_downloaded\",\"eta\",\"save_path\",\"ratio\",\"distributed_copies\",\"total_done\"]]"
   check "torrentsStatusBody: core.get_torrents_status with exactly the pinned keys + id"
     [ "\"method\":\"core.get_torrents_status\"" `isInfixOf` encKeys
     , pinnedParams `isInfixOf` encKeys
@@ -4490,7 +4494,17 @@ main = do
     torrentsStatusKeys
     [ "name", "state", "progress", "download_payload_rate", "upload_payload_rate"
     , "num_seeds", "num_peers", "total_seeds", "total_peers", "total_size", "total_downloaded", "eta"
-    , "save_path", "ratio" ]
+    , "save_path", "ratio", "distributed_copies", "total_done" ]
+  check "Torrent ToJSON includes DistributedCopies and TotalDone"
+    (Aeson.encode tFull)
+    (Aeson.encode (Aeson.object ["Id" .= torrentId tFull, "Name" .= torrentName tFull, "State" .= torrentState tFull
+      , "Progress" .= torrentProgress tFull, "DownloadRate" .= torrentDownloadRate tFull
+      , "UploadRate" .= torrentUploadRate tFull, "Seeds" .= torrentSeeds tFull
+      , "Peers" .= torrentPeers tFull, "TotalSeeds" .= torrentTotalSeeds tFull
+      , "TotalPeers" .= torrentTotalPeers tFull, "TotalSize" .= torrentTotalSize tFull
+      , "Downloaded" .= torrentDownloaded tFull, "Eta" .= torrentEta tFull
+      , "Ratio" .= torrentRatio tFull, "SavePath" .= torrentSavePath tFull
+      , "DistributedCopies" .= torrentCopies tFull, "TotalDone" .= torrentDone tFull]))
   let encOf v = BSC.unpack (LBS.toStrict (Aeson.encode v))
       methodIs m v = ("\"method\":\"" ++ m ++ "\"") `isInfixOf` encOf v
   check "pause/resume/reannounce/remove/version bodies: methods + params"
@@ -4909,8 +4923,8 @@ main = do
   -- milestone 37: live deluge progress on requests
   let sts37 = [ ("Shrek.2001.1080p.BluRay.x265-LAMA", "Downloading", 42.5, 1024.0)
               , ("Other Movie 2020", "Seeding", 100.0, 0.0) ]
-      sts37r = [ ("Shrek.2001.1080p.BluRay.x265-LAMA", "Downloading", 42.5, 1024.0, 0, 4)
-               , ("Other Movie 2020", "Seeding", 100.0, 0.0, 12, 3) ]
+      sts37r = [ ("Shrek.2001.1080p.BluRay.x265-LAMA", "Downloading", 42.5, 1024.0, 0, 4, 0.0, 0.0)
+               , ("Other Movie 2020", "Seeding", 100.0, 0.0, 12, 3, 2789.0, 536870912.0) ]
   check "m37 matchTorrentProgress: release-name match"
     (matchTorrentProgress "Shrek 2001" (Just "Shrek 2001 1080p BluRay x265-LAMA") sts37)
     (Just (42.5, "Downloading"))
@@ -4960,12 +4974,12 @@ main = do
     (btihFromMagnet "magnet:?dn=x") Nothing
   check "m82 btihFromMagnet: non-hex -> Nothing"
     (btihFromMagnet "magnet:?xt=urn:btih:ZZZZnothexzzzz") Nothing
-  check "m82 parseTorrentStatusesRich: name/state/progress/rate/seeds/peers"
-    (parseTorrentStatusesRich (case Aeson.decode (LBSC.pack "{\"abc\":{\"name\":\"Shrek\",\"state\":\"Downloading\",\"progress\":42.5,\"download_payload_rate\":1024,\"num_seeds\":3,\"num_peers\":7}}") of Just v -> v; Nothing -> Aeson.Null))
-    [("Shrek", "Downloading", 42.5, 1024.0, 3, 7)]
+  check "m82 parseTorrentStatusesRich: name/state/progress/rate/seeds/peers/copies/total_done"
+    (parseTorrentStatusesRich (case Aeson.decode (LBSC.pack "{\"abc\":{\"name\":\"Shrek\",\"state\":\"Downloading\",\"progress\":42.5,\"download_payload_rate\":1024,\"num_seeds\":3,\"num_peers\":7,\"distributed_copies\":2789.0,\"total_done\":536870912.0}}") of Just v -> v; Nothing -> Aeson.Null))
+    [("Shrek", "Downloading", 42.5, 1024.0, 3, 7, 2789.0, 536870912.0)]
   check "m82 parseTorrentStatusesRich: missing keys skipped, defaults 0"
     (parseTorrentStatusesRich (case Aeson.decode (LBSC.pack "{\"abc\":{\"name\":\"X\",\"state\":\"Seeding\",\"progress\":100}}") of Just v -> v; Nothing -> Aeson.Null))
-    [("X", "Seeding", 100.0, 0.0, 0, 0)]
+    [("X", "Seeding", 100.0, 0.0, 0, 0, 0.0, 0.0)]
 
   mPy83 <- findExecutable "python3"
   case mPy83 of
@@ -5198,7 +5212,7 @@ main = do
             (\_ -> do
               rok <- waitForFile (m38log ++ ".ready") 40
               if not rok then putStrLn "PASS: m38 mock phase skipped (mock did not start)" else act)
-      let basicOf = map (\(n, s, p, r, _, _) -> (n, s, p, r)) . either (const []) id
+      let basicOf = map (\(n, s, p, r, _, _, _, _) -> (n, s, p, r)) . either (const []) id
           reqRespBody r = case r of
             Right (ResponseBuilder _ _ b) -> LBS.toStrict (toLazyByteString b)
             _ -> ""

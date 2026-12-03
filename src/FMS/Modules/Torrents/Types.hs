@@ -25,6 +25,8 @@ data Torrent = Torrent
   , torrentEta         :: !Double  -- ^ seconds
   , torrentRatio       :: !Double
   , torrentSavePath    :: !Text
+  , torrentCopies      :: !Double  -- ^ distributed copies (0.0 for fake swarms)
+  , torrentDone        :: !Double  -- ^ total done bytes in swarm (0.0 for fake swarms)
   } deriving (Eq, Show)
 
 instance ToJSON Torrent where
@@ -44,6 +46,8 @@ instance ToJSON Torrent where
     , "Eta" .= torrentEta t
     , "Ratio" .= torrentRatio t
     , "SavePath" .= torrentSavePath t
+    , "DistributedCopies" .= torrentCopies t
+    , "TotalDone" .= torrentDone t
     ]
 
 instance FromJSON Torrent where
@@ -64,6 +68,8 @@ instance FromJSON Torrent where
       <*> o .:? "Eta"         .!= 0
       <*> o .:? "Ratio"       .!= 0
       <*> o .:? "SavePath"    .!= ""
+      <*> o .:? "DistributedCopies" .!= 0
+      <*> o .:? "TotalDone"   .!= 0
 
 -- | Deluge connection health, as @GET /Torrents/Status@ reports it.
 -- 'csError' / 'csVersion' are null when unknown.

@@ -4104,7 +4104,8 @@ main = do
         , reqSourceUrl = Nothing, reqMagnet = Nothing, reqDownloadUrl = Nothing
         , reqCreatedAt = reqT0, reqUpdatedAt = reqT0
         , reqApprovedBy = Nothing, reqError = Nothing, reqDownloadDir = Nothing
-        , reqProgress = Nothing, reqTorrentState = Nothing, reqSeeds = Nothing, reqPeers = Nothing }
+        , reqProgress = Nothing, reqTorrentState = Nothing, reqSeeds = Nothing, reqPeers = Nothing
+        , reqRealCopies = Nothing }
       reqT0 = UTCTime (fromGregorian 2026 1 1) 0
   check "duplicateOf: active match, rejected ignored, other title no"
     [ fmap reqId (duplicateOf "The Matrix" [mkReq "the matrix" Pending])
@@ -4119,7 +4120,7 @@ main = do
   check "Request ToJSON: PascalCase API keys"
     reqKeys
     [ "ApprovedBy", "CreatedAt", "DownloadDir", "DownloadUrl", "Episode", "Error", "Id", "Magnet"
-    , "MediaType", "Peers", "Progress", "Query", "Season", "Seeds", "SizeBytes", "SourceIndexer", "SourceRelease", "SourceUrl"
+    , "MediaType", "Peers", "Progress", "Query", "RealCopies", "Season", "Seeds", "SizeBytes", "SourceIndexer", "SourceRelease", "SourceUrl"
     , "Status", "Title", "TmdbId", "TorrentState", "UpdatedAt", "UserId", "UserName", "Year" ]
   check "Request JSON roundtrip (PascalCase)"
     [ Aeson.decode (Aeson.encode (mkReq "Dune" Downloading)) == Just (mkReq "Dune" Downloading) ]
@@ -4483,7 +4484,7 @@ main = do
   check "parseTorrents: non-object result -> []"
     (parseTorrents (Aeson.String "nope")) []
   let encKeys = BSC.unpack (LBS.toStrict (Aeson.encode (torrentsStatusBody 4)))
-      pinnedParams = "\"params\":[{},[\"name\",\"state\",\"progress\",\"download_payload_rate\",\"upload_payload_rate\",\"num_seeds\",\"num_peers\",\"total_seeds\",\"total_peers\",\"total_size\",\"total_downloaded\",\"eta\",\"save_path\",\"ratio\"]]"
+      pinnedParams = "\"params\":[{},[\"name\",\"state\",\"progress\",\"download_payload_rate\",\"upload_payload_rate\",\"num_seeds\",\"num_peers\",\"total_seeds\",\"total_peers\",\"total_size\",\"total_downloaded\",\"eta\",\"save_path\",\"ratio\",\"distributed_copies\",\"total_done\"]]"
   check "torrentsStatusBody: core.get_torrents_status with exactly the pinned keys + id"
     [ "\"method\":\"core.get_torrents_status\"" `isInfixOf` encKeys
     , pinnedParams `isInfixOf` encKeys
@@ -4496,14 +4497,14 @@ main = do
     , "save_path", "ratio", "distributed_copies", "total_done" ]
   check "Torrent ToJSON includes DistributedCopies and TotalDone"
     (Aeson.encode tFull)
-    (Aeson.object ["Id" .= torrentId tFull, "Name" .= torrentName tFull, "State" .= torrentState tFull
+    (Aeson.encode (Aeson.object ["Id" .= torrentId tFull, "Name" .= torrentName tFull, "State" .= torrentState tFull
       , "Progress" .= torrentProgress tFull, "DownloadRate" .= torrentDownloadRate tFull
       , "UploadRate" .= torrentUploadRate tFull, "Seeds" .= torrentSeeds tFull
       , "Peers" .= torrentPeers tFull, "TotalSeeds" .= torrentTotalSeeds tFull
       , "TotalPeers" .= torrentTotalPeers tFull, "TotalSize" .= torrentTotalSize tFull
       , "Downloaded" .= torrentDownloaded tFull, "Eta" .= torrentEta tFull
       , "Ratio" .= torrentRatio tFull, "SavePath" .= torrentSavePath tFull
-      , "DistributedCopies" .= torrentCopies tFull, "TotalDone" .= torrentDone tFull])
+      , "DistributedCopies" .= torrentCopies tFull, "TotalDone" .= torrentDone tFull]))
   let encOf v = BSC.unpack (LBS.toStrict (Aeson.encode v))
       methodIs m v = ("\"method\":\"" ++ m ++ "\"") `isInfixOf` encOf v
   check "pause/resume/reannounce/remove/version bodies: methods + params"
@@ -5211,7 +5212,7 @@ main = do
             (\_ -> do
               rok <- waitForFile (m38log ++ ".ready") 40
               if not rok then putStrLn "PASS: m38 mock phase skipped (mock did not start)" else act)
-      let basicOf = map (\(n, s, p, r, _, _) -> (n, s, p, r)) . either (const []) id
+      let basicOf = map (\(n, s, p, r, _, _, _, _) -> (n, s, p, r)) . either (const []) id
           reqRespBody r = case r of
             Right (ResponseBuilder _ _ b) -> LBS.toStrict (toLazyByteString b)
             _ -> ""

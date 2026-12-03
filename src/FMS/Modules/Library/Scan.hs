@@ -429,7 +429,7 @@ itemFromGroup folder paths = case paths of
   [p]       -> itemFromPath folder p     -- singleton: no version list
   (p : _) -> do
     item <- itemFromPath folder p
-    pure item { itemVersions = paths }
+    pure item { itemVersions = nub paths }
 
 -- | Build a 'MediaItem' from a path: size + mtime from the filesystem,
 -- title = base name, mime from the extension, classification via

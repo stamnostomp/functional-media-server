@@ -86,7 +86,8 @@ fms, so fms reaches the deluge-web JSON-RPC by service-name DNS at
   change it in =./var/deluge= and update the compose file),
   =FMS_DOWNLOAD_DIR=/downloads=.
 - Ports: 8112 published only to debug the deluge web UI directly;
-  6881 tcp+udp for torrent peer traffic.
+  6881 tcp+udp for torrent peer traffic; 51413 tcp+udp (m102: the pinned
+  peer listen port, random_port off).
 - The dashboard /dashboard TORRENTS tab talks only to fms, which
   proxies deluge.
 
@@ -100,6 +101,8 @@ superseded by the compose-managed deluge.
 #+begin_src sh
 docker run -d --name deluge \
   -p 8112:8112 \
+  -p 51413:51413 \
+  -p 51413:51413/udp \
   -e PUID=$(id -u) -e PGID=$(id -g) \
   -v /srv/deluge/config:/config \
   -v /srv/downloads:/downloads \
@@ -108,6 +111,17 @@ docker run -d --name deluge \
 #+end_src
 
 Web UI at http://192.168.1.180:8112 (default password =deluge=).
+
+m102 note: deluge is pinned to listen port 51413 (=random_port= off in
+its core config) and the container publishes 51413 tcp+udp;
+=networking.firewall.allowedTCPPorts=/=allowedUDPPorts= on the host
+accept 51413, so inbound peer connections can actually reach the daemon
+(previously random_port put it on a random high port that was never
+published). The upstream NAT blocks outbound TCP to 6881-6891, so peer
+traffic here only flows over uTP/UDP - fms therefore forces uTP-only on
+every push/poll via core.set_config (=enable_outgoing_tcp=false=,
+=enable_incoming_tcp=false=, =mixed_mode_algorithm=0=,
+=max_half_open_connections=10=).
 
 * Wiring FMS -> Deluge (dashboard)
 
@@ -155,8 +169,9 @@ Dashboard (/dashboard, admin) -> TORRENTS tab -> DOWNLOAD CLIENT:
   =FMS_DOWNLOAD_DIR=/media/downloads=.
 - Deluge: =linuxserver/deluge= container, =-p 8112:8112=,
   =~/services/deluge/config:/config=, =/media/downloads:/downloads=.
-- Firewall: =networking.firewall.allowedTCPPorts = [ 8096 8112 6881..6891 ]=
-  and =allowedUDPPorts = [ 6881..6891 ]= (deluge peer listen ports, m79)
+- Firewall: =networking.firewall.allowedTCPPorts = [ 8096 8112 51413 6881..6891 ]=
+  and =allowedUDPPorts = [ 51413 6881..6891 ]= (deluge peer listen ports, m79;
+  m102 adds the pinned 51413)
   added to
   /etc/nixos/configuration.nix; on this VM the rebuild's bootloader step
   aborts the switch, so the rules were also inserted at runtime
@@ -169,9 +184,13 @@ Dashboard (/dashboard, admin) -> TORRENTS tab -> DOWNLOAD CLIENT:
   peers times out; 443/853/8443 answer; UDP high ports e.g. STUN 19302 work),
   so peer traffic only flows over uTP/UDP. FMS therefore sends
   core.set_config on every push AND every status poll (delugeSetConfigBody):
-  enable_outgoing_utp/enable_incoming_utp=true, mixed_mode_algorithm=1,
-  max_active_downloading/seeding/limit=-1 (a stuck 0% torrent otherwise
-  wedges the active queue and new requests sit Queued forever). m80 also
+  enable_outgoing_utp/enable_incoming_utp=true, max_active_downloading/
+  seeding/limit=-1 (a stuck 0% torrent otherwise wedges the active queue
+  and new requests sit Queued forever). m102 update: uTP-ONLY now -
+  enable_outgoing_tcp/enable_incoming_tcp=false, mixed_mode_algorithm=0,
+  max_half_open_connections=10 (TCP disabled so half-open slots are not
+  burned on NAT-blocked ports), and deluge pinned to listen port 51413
+  (random_port off), published tcp+udp. m80 also
   fixed the import matcher: downloaded files are matched against the live
   Deluge TORRENT name and against every path component raw + extension
   stripped (deluge saves into <downloads>/<Torrent.Name>/<release file>;

@@ -4972,16 +4972,22 @@ main = do
     Just _  -> m83MockTests
     Nothing -> putStrLn "PASS: m83 mock-tmdb IO tests skipped (python3 not in PATH)"
 
-  check "m80 delugeSetConfigBody: core.set_config with utp + unlimited queue"
+  check "m80/m102 delugeSetConfigBody: core.set_config with uTP-only (TCP off, mixed_mode 0, half-open 10) + unlimited queue"
     (let enc = TE.decodeUtf8 (LBS.toStrict (Aeson.encode (delugeSetConfigBody 5)))
      in ( T.isInfixOf "\"method\":\"core.set_config\"" enc
         , T.isInfixOf "\"enable_outgoing_utp\":true" enc
         , T.isInfixOf "\"enable_incoming_utp\":true" enc
-        , T.isInfixOf "\"mixed_mode_algorithm\":1" enc
+        , T.isInfixOf "\"enable_outgoing_tcp\":false" enc
+        , T.isInfixOf "\"enable_incoming_tcp\":false" enc
+        , T.isInfixOf "\"mixed_mode_algorithm\":0" enc
+        , T.isInfixOf "\"max_half_open_connections\":10" enc
         , T.isInfixOf "\"max_active_downloading\":-1" enc
         , T.isInfixOf "\"max_active_seeding\":-1" enc
+        , T.isInfixOf "\"max_active_limit\":-1" enc
+        , T.isInfixOf "\"max_downloads_global\":-1" enc
+        , T.isInfixOf "\"dont_count_slow_torrents\":false" enc
         , T.isInfixOf "\"id\":5" enc ))
-    (True, True, True, True, True, True, True)
+    (True, True, True, True, True, True, True, True, True, True, True, True, True)
   -- m50: attachLiveProgress fills ANY matching request (not only Downloading)
   check "m50 attachLiveProgress: Imported request with matching Seeding torrent gets Progress 100/Seeding + Seeds/Peers"
     (map (\rq -> (reqStatus rq, reqProgress rq, reqTorrentState rq, reqSeeds rq, reqPeers rq))

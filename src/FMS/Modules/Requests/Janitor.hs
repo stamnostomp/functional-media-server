@@ -6,7 +6,7 @@ module FMS.Modules.Requests.Janitor
 -- torrent statuses (name/state/progress/rate/seeds/peers) and, for every
 -- Downloading request whose live torrent matches but has ~0 progress AND 0
 -- connected seeds, removes and re-adds the magnet (fresh peer state) at most
--- once per 10 minutes per request. Root cause fixed here: on this NAT,
+-- once per 30 minutes per request (m102; was 10). Root cause fixed here: on this NAT,
 -- outbound TCP to classic peer ports (6881 etc.) is blocked, so a torrent
 -- whose first announce only yielded unreachable peers sits at 0% forever
 -- with "Announce OK"; a fresh re-add + force_reannounce after the uTP/queue
@@ -41,8 +41,11 @@ stalledProgress :: Double
 stalledProgress = 0.5
 
 -- | Minimum seconds between re-adds of the same request.
+-- m102: raised 600 -> 1800 (30 min) to reduce announce storms against the
+-- NAT (each re-add triggers a full reannounce; hammering it every 10 min
+-- wedges deluged into CPU spin).
 readdCooldownSecs :: NominalDiffTime
-readdCooldownSecs = 600
+readdCooldownSecs = 1800
 
 -- | Fork the janitor loop (called once from the requests module init).
 startRequestsJanitor :: AppM ()

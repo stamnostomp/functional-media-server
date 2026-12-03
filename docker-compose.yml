@@ -37,6 +37,8 @@ services:
       - "8112:8112"          # optional: direct deluge web ui for debugging only
       - "6881:6881"           # torrent traffic (tcp+udp)
       - "6881:6881/udp"
+      - "51413:51413"         # m102: pinned peer listen port (random_port off), tcp+udp
+      - "51413:51413/udp"
     volumes:
       - ./downloads:/downloads
       - ./var/deluge:/config

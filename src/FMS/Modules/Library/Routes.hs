@@ -33,6 +33,7 @@ import qualified Data.Text.Encoding as TE
 import Network.HTTP.Types (status201, urlDecode)
 import Network.Wai (Request, Response, queryString, responseLBS, strictRequestBody)
 import System.Directory (getFileSize)
+import System.FilePath (takeFileName)
 import Text.Read (readMaybe)
 
 import FMS.Core.Module (Route, Segment(..), delete, get, jsonResponse, post)
@@ -586,6 +587,7 @@ mediaSourcesHandler captures req =
               , "Size"      .= sz
               , "IsDefault" .= (n == (0 :: Int))
               , "Name"      .= itemTitle item
+              , "Label"     .= T.pack (takeFileName p)  -- m106: add filename as label
               ])
           pure (jsonResponse srcs)
 

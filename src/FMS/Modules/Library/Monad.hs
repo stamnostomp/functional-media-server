@@ -198,15 +198,16 @@ scanFoldersAndApply folders follow = do
         allLoops     = concat [ ls | (_, ls, _) <- perFolder ]
         folderOf     = Map.fromList
           [ (p, fid) | (ss, _, fid) <- perFolder, (p, _, _) <- ss ]
-    -- Milestone 4j (multi-version media): video files are grouped by
-    -- (directory, normalizeVersionTitle basename); each group becomes ONE
-    -- item keyed by its best path (the group's primary). Non-video files
-    -- stay singletons. The diff below runs over group primaries, so a
-    -- version file appearing/disappearing does not create/remove an item --
+    -- Milestone 4j (multi-version media) + m106: video files are grouped by
+    -- (folderId, normalizeVersionTitle (takeFileName path)) across all folders;
+    -- each group becomes ONE item keyed by its best path (the group's primary).
+    -- Non-video files stay singletons. The diff below runs over group primaries,
+    -- so a version file appearing/disappearing does not create/remove an item --
     -- only a disappearing PRIMARY does, and then the next surviving
     -- version is promoted (same item id) when possible.
     let scannedMap  = Map.fromList [ (p, (s, t)) | (p, s, t) <- scannedStats ]
-        videoGroups = groupVersions [ (p, s) | (p, s, _) <- scannedStats, isVideo p ]
+        videoFiles = [ (folderOf Map.! p, p, s) | (p, s, _) <- scannedStats, isVideo p ]
+        videoGroups = groupVersions videoFiles
         groupPaths  g = map fst g                       -- best first
         primaryOf   g = case g of ((p, _) : _) -> p; [] -> ""  -- groups are non-empty
         nonVideo    = [ (p, s, t) | (p, s, t) <- scannedStats, not (isVideo p) ]
@@ -216,6 +217,34 @@ scanFoldersAndApply folders follow = do
         pathToGroup = Map.fromList [ (p, g) | g <- videoGroups, (p, _) <- g ]
         primarySet  = Map.fromList [ (p, ()) | (p, _, _) <- scanList ]
     existingItems0 <- withAcid (`query` GetAllItems)
+    -- Legacy-duplicate merge pass (m106): when a removed/legacy singleton item
+    -- (itemVersions == []) has a path that is a member of a surviving scanned group,
+    -- MERGE it into the surviving primary item via RekeyItem + RemovePaths on the donor.
+    -- This handles the case where the previous scans created separate items for
+    -- releases in different subdirectories, and now we want to merge them into one.
+    _ <- forM existingItems0 $ \legacyItem -> do
+      when (null (itemVersions legacyItem) && not (Map.member (itemPath legacyItem) primarySet)) $ do
+        -- This legacy item is a singleton that's not in the new primary set
+        -- Check if its path is a member of any surviving group
+        case Map.lookup (itemPath legacyItem) pathToGroup of
+          Just survivingGroup -> do
+            let survivingPrimary = primaryOf survivingGroup
+                allVersions = groupPaths survivingGroup
+                legacyPath = itemPath legacyItem
+                -- Only merge if the legacy path is NOT already the primary of its group
+                -- (that would be a promotion case handled below)
+            when (legacyPath /= survivingPrimary) $ do
+              mSurvivingId <- withAcid (`query` GetIdByPath survivingPrimary)
+              case mSurvivingId of
+                Just survivingId -> do
+                  -- Merge the legacy item into the surviving primary
+                  _ <- withAcid (`update` RekeyItem legacyPath survivingPrimary allVersions)
+                  -- Remove the legacy path from the path->id mapping
+                  _ <- withAcid (`update` RemovePaths [legacyPath])
+                  pure ()
+                Nothing -> pure () -- surviving primary not registered yet, will be handled below
+          _ -> pure () -- legacy path not in any surviving group
+
     -- promotion pass: a removed primary whose group still has surviving
     -- files is re-keyed to the group's new primary (same item id)
     promotedOrRemoved <- forM [ itemPath i | i <- existingItems0

@@ -373,16 +373,16 @@ versionRank base =
                    , tok `elem` T.words spaced ]
   in if null ranks then 0 else maximum ranks
 
--- | Pure (milestone 4j): group @(path, size)@ pairs by
--- @(directory, 'normalizeVersionTitle' baseName)@. Every member list is
+-- | Pure (milestone 4j, m106): group @(folderId, path, size)@ pairs by
+-- @(folderId, 'normalizeVersionTitle' (takeFileName path))@. Every member list is
 -- sorted BEST FIRST: 'versionRank' desc, then size desc, then path asc.
 -- The groups themselves are sorted by their primary (head) path, so the
 -- output is deterministic. Callers pass only video files; non-video files
 -- must not be grouped (they are handled as singletons by the caller).
-groupVersions :: [(FilePath, Integer)] -> [[(FilePath, Integer)]]
+groupVersions :: [(Text, FilePath, Integer)] -> [[(FilePath, Integer)]]
 groupVersions files =
-  let keyed   = [ ((takeDirectory p, normalizeVersionTitle (T.pack (takeBaseName p))), [(p, s)])
-                | (p, s) <- files ]
+  let keyed   = [ ((folderId, normalizeVersionTitle (T.pack (takeFileName p))), [(p, s)])
+                | (folderId, p, s) <- files ]
       grouped = Map.toList (Map.fromListWith (++) keyed)
       sorted  = map (sortBy versionCmp . snd) grouped
       groupPrimary g = case g of ((p, _) : _) -> p; [] -> ""  -- groups are non-empty

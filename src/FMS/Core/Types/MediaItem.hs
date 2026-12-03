@@ -253,9 +253,10 @@ instance ToJSON MediaItem where
 -- endpoints keep the PascalCase 'ToJSON' above.
 simpleItemJson :: MediaItem -> Value
 simpleItemJson i = object
-  [ "id"    .= itemId i
-  , "title" .= itemTitle i
-  , "size"  .= itemSize i
-  , "mime"  .= itemMime i
-  , "path"  .= itemPath i   -- m77: the real file path, so the UI player can show the actual FILE name (with extension), not the TMDB title
+  [ "id"      .= itemId i
+  , "title"   .= itemTitle i
+  , "size"    .= itemSize i
+  , "mime"    .= itemMime i
+  , "path"    .= itemPath i   -- m77: the real file path, so the UI player can show the actual FILE name (with extension), not the TMDB title
+  , "versions".= itemVersions i  -- m106: multi-version support
   ]

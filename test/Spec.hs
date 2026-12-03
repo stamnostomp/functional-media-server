@@ -3003,16 +3003,20 @@ main = do
     [5, 4, 4, 3, 2, 1, 0]
     (map versionRank ["Movie.8k", "Movie.4K", "Movie.2160p", "Movie.1080p", "Movie.720p", "Movie.480p", "Movie"])
   let gv = groupVersions
-        [ ("/m/Movie.1080p.mkv", 1000), ("/m/Movie.2160p.mkv", 4000)
-        , ("/m/Movie.720p.mkv", 500), ("/m/Other.mp4", 10) ]
-  check "groupVersions groups by (dir, normalized title), best first"
+        [ ("1", "/m/Movie.1080p.mkv", 1000), ("1", "/m/Movie.2160p.mkv", 4000)
+        , ("1", "/m/Movie.720p.mkv", 500), ("1", "/m/Other.mp4", 10) ]
+  check "groupVersions groups by (folderId, normalized title), best first"
     [[("/m/Movie.2160p.mkv", 4000), ("/m/Movie.1080p.mkv", 1000), ("/m/Movie.720p.mkv", 500)], [("/m/Other.mp4", 10)]]
     gv
   check "groupVersions tie on rank breaks by size desc then path asc"
     [[("/m/Movie.1080p.BluRay.mkv", 900), ("/m/Movie.1080p.WEB-DL.mkv", 900), ("/m/Movie.1080p.mkv", 100)]]
-    (groupVersions [("/m/Movie.1080p.mkv",100),("/m/Movie.1080p.WEB-DL.mkv",900),("/m/Movie.1080p.BluRay.mkv",900)])
-  check "groupVersions separates directories"
-    2 (length (groupVersions [("/a/Movie.1080p.mkv",1),("/b/Movie.1080p.mkv",1)]))
+    (groupVersions [("1", "/m/Movie.1080p.mkv",100),("1", "/m/Movie.1080p.WEB-DL.mkv",900),("1", "/m/Movie.1080p.BluRay.mkv",900)])
+  check "groupVersions separates folders (different folderId)"
+    2 (length (groupVersions [("1", "/a/Movie.1080p.mkv",1),("2", "/b/Movie.1080p.mkv",1)]))
+  check "groupVersions merges same movie across different subdirectories (same folderId)"
+    1 (length (groupVersions [("1", "/movies/torrent1/Movie.1080p.mkv",1),("1", "/movies/torrent2/Movie.2160p.mkv",1)]))
+  check "groupVersions different years stay separate (different normalized titles)"
+    2 (length (groupVersions [("1", "/movies/Movie.2020.1080p.mkv",1),("1", "/movies/Movie.2021.1080p.mkv",1)]))
   -- milestone 2e: photos/books are never multi-version grouped by the
   -- caller (only video/* goes into groupVersions -- FMS.Modules.Library.Monad);
   -- groupVersions itself groups whatever it is given, so simulate the
@@ -3021,7 +3025,7 @@ main = do
     [[("/m/Movie.1080p.mkv", 100)], [("/m/photo.jpg", 5)], [("/m/photo2.png", 6)]]
     (let isVideo p = "video" `T.isPrefixOf` mimeFor p
          files = [("/m/Movie.1080p.mkv", 100), ("/m/photo.jpg", 5), ("/m/photo2.png", 6)]
-     in groupVersions [ (p, s) | (p, s) <- files, isVideo p ]
+     in groupVersions [ ("1", p, s) | (p, s) <- files, isVideo p ]
         ++ [ [(p, s)] | (p, s) <- files, not (isVideo p) ])
   let vpItem = v4 { itemVersions = ["/m/a.1080p.mkv", "/m/a.2160p.mkv"], itemPath = "/m/a.1080p.mkv" }
   check "versionParam: absent -> 0, valid -> n, invalid -> Left"
@@ -3881,15 +3885,16 @@ main = do
       uiKeys = case simpleItemJson uiItem of
         Aeson.Object o -> sort (map Key.toText (KeyMap.keys o))
         _ -> []
-  check "simpleItemJson: exactly the lowercase keys id/title/size/mime/path (m77 adds path)"
-    ["id", "mime", "path", "size", "title"] uiKeys
-  check "simpleItemJson: values for id/title/size/mime/path"
-    [True, True, True, True, True]
+  check "simpleItemJson: exactly the lowercase keys id/title/size/mime/path/versions (m106 adds versions)"
+    ["id", "mime", "path", "size", "title", "versions"] uiKeys
+  check "simpleItemJson: values for id/title/size/mime/path/versions"
+    [True, True, True, True, True, True]
     [ "\"id\":\"7\"" `BSC.isInfixOf` uiEnc
     , "\"title\":\"Movie\"" `BSC.isInfixOf` uiEnc
     , "\"size\":12345" `BSC.isInfixOf` uiEnc
     , "\"mime\":\"video/mp4\"" `BSC.isInfixOf` uiEnc
-    , "\"path\":\"/lib/movie.mp4\"" `BSC.isInfixOf` uiEnc ]
+    , "\"path\":\"/lib/movie.mp4\"" `BSC.isInfixOf` uiEnc
+    , "\"versions\":[]" `BSC.isInfixOf` uiEnc ]
   check "progressPercent: 0/negative duration -> 0, half -> 50, over -> 100, neg cur -> 0"
     [0, 0, 50, 100, 0, 25, 100]
     [ progressPercent 30 0, progressPercent 5 (-3), progressPercent 50 100

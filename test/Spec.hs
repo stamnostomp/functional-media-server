@@ -4511,12 +4511,13 @@ main = do
     [ fieldOf "Ok" csJ, fieldOf "Connected" csJ, fieldOf "Error" csJ, fieldOf "Version" csJ ]
     [ Just (Aeson.Bool True), Just (Aeson.Bool False)
     , Just (Aeson.String "e"), Just (Aeson.String "2.0.4.0") ]
-  -- in-process handler tests: effective settings point at a closed port,
-  -- so every deluge call fails fast (connection refused) -- the graceful
-  -- error paths. Auth state bootstrapped so the admin mutations can pass
-  -- requireAdmin with the admin API key.
+  -- in-process handler tests: FMS_TORRENT_ENABLED=false makes the
+  -- native client fail fast (graceful error paths), replacing the old
+  -- "deluge down via closed port" approach. Auth state bootstrapped so
+  -- the admin mutations can pass requireAdmin with the admin API key.
   let tdir = "/tmp/fms-torrents-state"
   resetDir tdir
+  setEnv "FMS_TORRENT_ENABLED" "false"
   let cfgT = cfg27 { configStateDir = tdir
                    , configDelugeUrl = "http://127.0.0.1:1/json"
                    , configDelugePassword = "pw", configDownloadDir = tdir </> "dl" }
@@ -4584,6 +4585,7 @@ main = do
   rDel <- runRoute "DELETE" ["Torrents", "deadbeef"] reqDel
   check "DELETE /Torrents/:id?removeData=true with deluge down + unknown id -> 404"
     (respStatus rDel) 404
+  unsetEnv "FMS_TORRENT_ENABLED"
   -- m99: POST /Requests rejects a release with 0 seeders; seeded or unknown
   -- seeders are still accepted
   _ <- runApp envT loadRequestsIntoState

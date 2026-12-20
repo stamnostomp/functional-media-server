@@ -242,7 +242,7 @@ torrentStatuses client = do
   e <- TC.listTorrents client
   pure (either (Left . show) (Right . map proj) e)
   where
-    proj ti = (tiName ti, stateName (tiState ti), tiProgress ti, fromIntegral (tiDownRate ti))
+    proj ti = (TC.tiName ti, stateName (TC.tiState ti), TC.tiProgress ti, fromIntegral (TC.tiDownRate ti))
 
 -- | m82/m105: like 'torrentStatuses' but the rich 8-tuple
 -- @(name, state, progress 0-100, rate, num_seeds, num_peers,
@@ -261,8 +261,8 @@ torrentStatusesRich client = do
   pure (either (Left . show) (Right . map proj) e)
   where
     proj ti =
-      ( tiName ti, stateName (tiState ti), tiProgress ti, fromIntegral (tiDownRate ti)
-      , tiSeeds ti, tiPeers ti, fromIntegral (tiSeeds ti), tiTotalDone ti )
+      ( TC.tiName ti, stateName (TC.tiState ti), TC.tiProgress ti, fromIntegral (TC.tiDownRate ti)
+      , TC.tiSeeds ti, TC.tiPeers ti, fromIntegral (TC.tiSeeds ti), TC.tiTotalDone ti )
 
 -- | m110: force an immediate tracker reannounce of an EXISTING torrent
 -- (no remove/re-add). The requests janitor calls this for a stalled

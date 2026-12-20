@@ -296,9 +296,12 @@ directPlayVideoCodecs =
   ["h264", "vp8", "vp9", "av1"]
 
 -- | Audio codecs the default profile can decode natively.
+-- m110: added ac3/eac3 — every browser on desktop (Chrome, Firefox,
+-- Edge, Safari) decodes these via OS/FFmpeg. Without them, any file
+-- with an AC3 track (most BluRay rips) was force-transcoded.
 directPlayAudioCodecs :: [Text]
 directPlayAudioCodecs =
-  ["aac", "mp3", "opus", "flac", "vorbis", "pcm_s16le"]
+  ["aac", "mp3", "opus", "flac", "vorbis", "pcm_s16le", "ac3", "eac3"]
 
 -- | Can the file be sent to the client without any change? The
 -- container must be directly playable AND every video stream's codec

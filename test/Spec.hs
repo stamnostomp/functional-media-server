@@ -3668,21 +3668,28 @@ main = do
     , intervalsOverlap (0, 3) (3, 5), intervalsOverlap (0, 3) (4, 5)
     , intervalsOverlap (5, 6) (0, 3) ]
   let blacks16 = [(0, 3), (13, 16)]
-  check "proposeSegments: black intro 0-3 + outro 13-16 with duration 16"
-    (Just (0, 3), Just (13, 16)) (proposeSegments 16 blacks16 [])
+  -- m107: intro must start >= 10s — t=0 chains are studio logos, not title sequences
+  check "proposeSegments: black at 0-3 is NOT intro (studio logo), outro 13-16 still detected"
+    (Nothing, Just (13, 16)) (proposeSegments 16 blacks16 [])
   check "proposeSegments: no intervals -> (Nothing, Nothing)"
     (Nothing, Nothing) (proposeSegments 16 [] [])
-  check "proposeSegments: silence-only intro works"
-    (Just (0, 2.5), Nothing) (proposeSegments 16 [] [(0, 2.5), (10, 11)])
-  check "proposeSegments: interval starting at 1s (within 2s) counts as intro"
-    (Just (1, 4), Nothing) (proposeSegments 16 [(1, 4)] [])
-  check "proposeSegments: intro longer than 300s is capped at 300"
-    (Just (0, 300), Nothing) (proposeSegments 400 [(0, 350)] [])
-  check "proposeSegments: outro longer than 300s is capped (start = duration-300)"
-    (Nothing, Just (100, 400)) (proposeSegments 400 [(50, 400)] [])
+  check "proposeSegments: silence at 0-2.5 is NOT intro (starts < 10s)"
+    (Nothing, Nothing) (proposeSegments 16 [] [(0, 2.5), (10, 11)])
+  check "proposeSegments: interval starting at 1s is NOT intro (starts < 10s)"
+    (Nothing, Nothing) (proposeSegments 16 [(1, 4)] [])
+  check "proposeSegments: intro starting at 15s with 10s duration IS detected"
+    (Just (15, 25), Nothing) (proposeSegments 60 [(15, 25)] [])
+  check "proposeSegments: intro chain at 12s extendable to 30s"
+    (Just (12, 30), Nothing) (proposeSegments 60 [(12, 20), (20.3, 30)] [])
+  check "proposeSegments: intro chain shorter than 5s is rejected"
+    (Nothing, Nothing) (proposeSegments 60 [(15, 18)] [])
+  check "proposeSegments: intro starting at 0 capped at 300 is NOT detected (starts < 10s)"
+    (Nothing, Nothing) (proposeSegments 400 [(0, 350)] [])
+  check "proposeSegments: long interval from 50s gives intro (50,300) + outro"
+    (Just (50, 300), Just (100, 400)) (proposeSegments 400 [(50, 400)] [])
   check "proposeSegments: duration <= 0 -> (Nothing, Nothing)"
     (Nothing, Nothing) (proposeSegments 0 blacks16 blacks16)
-  check "proposeSegments: mid-movie black interval is neither intro nor outro"
+  check "proposeSegments: mid-movie black interval at 6s is NOT intro (starts < 10s)"
     (Nothing, Nothing) (proposeSegments 16 [(6, 8)] [])
   check "blackdetectArgs / silencedetectArgs shapes"
     (True, True, True, True)

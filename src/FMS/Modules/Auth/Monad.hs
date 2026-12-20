@@ -124,6 +124,10 @@ instance MonadAuth AppM where
             tok <- liftIO mintToken
             tt  <- tokensTVar
             liftIO (atomically (modifyTVar' tt (HM.insert tok (userId u))))
+            -- m108: persist tokens so sessions survive restarts
+            cfg <- asks envConfig
+            toks <- currentTokens
+            liftIO (saveTokens (tokensFilePath cfg) toks)
             pure (Just (u, tok))
         | otherwise -> pure Nothing
       Nothing -> pure Nothing
@@ -147,6 +151,10 @@ instance MonadAuth AppM where
   revokeToken tok = do
     tt <- tokensTVar
     liftIO (atomically (modifyTVar' tt (HM.delete tok)))
+    -- m108: persist the removal too
+    cfg <- asks envConfig
+    toks <- currentTokens
+    liftIO (saveTokens (tokensFilePath cfg) toks)
 
   setAllowedFolders i mFolders = do
     m <- getUser i
@@ -176,6 +184,10 @@ instance MonadAuth AppM where
           then do
             tt <- tokensTVar
             liftIO (atomically (modifyTVar' tt (HM.filter (/= i))))
+            -- m108: persist the token removal
+            cfg <- asks envConfig
+            toks <- currentTokens
+            liftIO (saveTokens (tokensFilePath cfg) toks)
           else pure ()
         pure True
 
@@ -321,9 +333,12 @@ initAuthState = do
   users <- liftIO (loadOrBootstrapUsers cfg)
   tvU <- liftIO (newTVarIO users)
   putState authUsersKey tvU
-  tvT <- liftIO (newTVarIO (HM.empty :: HashMap Text Text))
+  -- m108: restore persisted session tokens so logins survive restarts
+  toks <- liftIO (loadTokens (tokensFilePath cfg))
+  tvT <- liftIO (newTVarIO toks)
   putState authTokensKey tvT
-  logInfo ("auth: " <> T.pack (show (HM.size users)) <> " user(s) loaded")
+  logInfo ("auth: " <> T.pack (show (HM.size users)) <> " user(s) loaded, "
+           <> T.pack (show (HM.size toks)) <> " session token(s) restored")
 
 -- Internals ---------------------------------------------------------------
 

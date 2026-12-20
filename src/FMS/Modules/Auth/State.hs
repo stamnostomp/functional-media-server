@@ -3,6 +3,9 @@ module FMS.Modules.Auth.State
   , loadUsers
   , saveUsers
   , loadOrBootstrapUsers
+  , tokensFilePath
+  , loadTokens
+  , saveTokens
   , hashPassword
   , verifyPassword
   , mintToken
@@ -74,6 +77,29 @@ loadOrBootstrapUsers cfg = do
           users = HM.singleton "1" admin
       saveUsers path users
       pure users
+
+-- | Where the session-token map is persisted: @stateDir/tokens.json@ — a
+-- bare JSON object mapping token -> user id. Without this, every server
+-- restart invalidated all sessions (m108).
+tokensFilePath :: Config -> FilePath
+tokensFilePath cfg = configStateDir cfg </> "tokens.json"
+
+-- | Load the persisted tokens file. Missing or unreadable yields an empty
+-- map — best-effort, never fatal (same pattern as 'loadUsers').
+loadTokens :: FilePath -> IO (HashMap Text Text)
+loadTokens path = do
+  exists <- doesFileExist path
+  if not exists
+    then pure HM.empty
+    else do
+      result <- try (LBS.readFile path) :: IO (Either SomeException LBS.ByteString)
+      pure $ case result of
+        Left _      -> HM.empty
+        Right bytes -> fromMaybe HM.empty (Aeson.decode bytes)
+
+-- | Persist the whole token map (token -> user id) as a bare JSON object.
+saveTokens :: FilePath -> HashMap Text Text -> IO ()
+saveTokens path toks = LBS.writeFile path (Aeson.encode toks)
 
 -- | Hash a plaintext password with bcrypt. Uses the package's default
 -- (slower, cost-14) policy — deliberately slowish, so callers run it via

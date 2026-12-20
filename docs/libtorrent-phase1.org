@@ -143,3 +143,17 @@ behavior). If the build fails, likely suspects in order:
    ~-I${boost.dev}/include~ in the flake override.
 3. ~-ltorrent-rasterbar~ at link time — check ~NIX_LDFLAGS~ contains the
    ~out/lib~ dir; fallback is ~ld-options~ with an explicit ~-L~.
+
+** Round 1 fix (GHC-72317): C type constructors must be in scope
+
+~import Foreign.C.Types (CDouble, CInt)~ imports the types but not their
+data constructors; ~foreign import~ declarations require the
+constructors in scope ("CInt cannot be marshalled in a foreign call
+because its data constructor is not in scope"). Fixed in commit f1bd9d0:
+~import Foreign.C.Types (CDouble(..), CInt(..))~.
+
+*Rule for all future FFI work (waves 2-4):* when a C type appears in a
+~foreign import~ declaration, import it with ~(..)~ — ~CInt(..)~,
+~CDouble(..)~, ~CChar(..)~, ~CUInt(..)~, etc. Modules that only use C
+types in signatures/literals (no foreign imports) can import them
+without ~(..)~.

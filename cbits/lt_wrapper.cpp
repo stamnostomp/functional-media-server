@@ -86,12 +86,18 @@ void copy_field(char* dst, std::size_t cap, std::string const& src) {
 }
 
 // Hex SHA-1 of a handle (v1 hash; truncated v2 hash for v2-only torrents).
-// Explicit span construction avoids relying on implicit sha1_hash->span
-// conversions. Note: libtorrent 2.x flag->integer conversions are explicit
-// (TORRENT_ABI_VERSION >= 2), so casts are used where needed below.
+// Manual hex encoding avoids relying on libtorrent internal span/to_hex APIs.
 std::string info_hash_hex(lt::torrent_handle const& h) {
   lt::sha1_hash const ih = h.info_hash();
-  return lt::aux::to_hex(lt::aux::span<char const>(ih.data(), 20));
+  static const char hexdigits[] = "0123456789abcdef";
+  std::string result;
+  result.reserve(40);
+  for (int i = 0; i < 20; ++i) {
+    unsigned char byte = static_cast<unsigned char>(ih.data()[i]);
+    result += hexdigits[(byte >> 4) & 0x0f];
+    result += hexdigits[byte & 0x0f];
+  }
+  return result;
 }
 
 // Find a torrent by hex info-hash (case-insensitive). Linear scan is fine

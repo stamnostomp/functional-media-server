@@ -2,7 +2,7 @@ module Main (main) where
 
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.QSemN (newQSemN, signalQSemN)
-import Control.Exception (bracket)
+import Control.Exception (bracket, catch, SomeException)
 import Control.Monad (when)
 import Data.Acid (closeAcidState, openLocalStateFrom, query, update)
 import Data.Acid.Local (createCheckpointAndClose)
@@ -115,14 +115,14 @@ import FMS.Modules.UserData.Monad (markPlayed, setFavorite, setPosition)
 import FMS.Modules.UserData.Persistence (loadUserData, saveUserData)
 import FMS.Modules.UserData.Routes (parseIdsBody)
 import FMS.Modules.AnnounceTrackers (parseTrackerList)
-import FMS.Modules.Requests.Push (autoApproveSize, base64Encode, btihFromMagnet, delugeAddFileBody, delugeAddMagnetBody, delugeConnectedBody, delugeConnectBody, delugeForceReannounceBody, delugeGetHostsBody, delugeLoginBody, delugeLoginTest, delugeSetConfigBody, delugeSetTrackersBody, delugeTorrentStatuses, delugeTorrentsStatusBody, getFirstHostId, importComplete, matchTorrentName, matchTorrentProgress, matchesDownload, matchesDownloadAny, matchesRequestDownload, matchesTorrentTitle, parseProxiedPath, parseTorrentStatuses, parseTorrentStatusesRich, pushRequest, slugify)
+import FMS.Modules.Requests.Push (autoApproveSize, base64Encode, btihFromMagnet, delugeAddFileBody, delugeAddMagnetBody, delugeConnectedBody, delugeConnectBody, delugeForceReannounceBody, delugeGetHostsBody, delugeLoginBody, delugeLoginTest, delugeSetConfigBody, delugeSetTrackersBody, delugeTorrentStatuses, delugeTorrentsStatusBody, getFirstHostId, importComplete, matchTorrentName, matchTorrentProgress, matchesDownload, matchesDownloadAny, matchesRequestDownload, matchesTorrentTitle, parseProxiedPath, parseTorrentStatuses, parseTorrentStatusesRich, pushRequest, rpcVoidOk, slugify)
 import FMS.Modules.Requests.Janitor (StallAction(..), cooldownElapsed, stallAction)
 import FMS.Modules.Requests.Monad (MonadRequests (..), loadRequestSettingsIntoState, loadRequestsIntoState)
 import Data.Aeson.Types (parseEither)
 import FMS.Modules.Requests.Persistence (requestFromPersist, requestToPersist)
 import FMS.Modules.Requests.Routes (CreateRequest (..), attachLiveProgress, fetchTorrentStatuses, markImported, requestsRoutes)
 import FMS.Modules.Torrents (torrentsModule)
-import FMS.Modules.Torrents.Client (libtorrentVersionBody, parseTorrents, pauseTorrentBody, reannounceTorrentBody, removeTorrentBody, resumeTorrentBody, rpcVoidOk, torrentsStatusBody, torrentsStatusKeys)
+import FMS.Modules.Torrents.Client (libtorrentVersionBody, parseTorrents, pauseTorrentBody, reannounceTorrentBody, removeTorrentBody, resumeTorrentBody, torrentsStatusBody, torrentsStatusKeys)
 import FMS.Modules.Torrents.Routes (requestsToFailOnRemove, torrentsRoutes)
 import FMS.Modules.Torrents.Types (ConnectionStatus (..), Torrent (..))
 import FMS.Modules.Requests.Types (Request (..), RequestSettings (..), RequestStatus (..), SettingsPatch (..), duplicateOf, effectiveAutoApproveGb, emptySettingsPatch, isActiveStatus, mergeSettings, normalizeTitle, settingsFromConfig, settingsPublicJson)
@@ -425,9 +425,14 @@ m29MockTests = do
   check "m29 delugeLoginTest not-ok when web.connect fails (web.connected false)" [mTestNoConn] [Just False]
   mPushFb <- withMock (8913 :: Int) logB "noconnect" $ do
     res <- pushRequest "http://127.0.0.1:8913/json" "deluge" (m29dir </> "dl-b") (Just "magnet:?xt=urn:btih:m29b") Nothing "Other Movie" [] (\_ -> pure (Left "no proxy"))
-    pure (Just (m29ok res))
+    pure (Just res)
   fbB <- doesFileExist (m29dir </> "dl-b" </> "other-movie.magnet")
-  check "m29 push falls back to the .magnet file when the daemon never connects" [mPushFb, Just fbB] [Just True, Just True]
+  -- m111: the fallback now returns Left (no fake success) but still writes
+  -- the .magnet file for manual pickup
+  check "m111 push fallback returns Left (not fake success) when daemon never connects"
+    [fmap (either (const False) (const True)) mPushFb, Just fbB] [Just False, Just True]
+  check "m111 push fallback error message mentions manual pickup"
+    [fmap (either (\e -> "manual pickup" `isInfixOf` e) (const False)) mPushFb] [Just True]
 
 
 -- | m37: mock deluge that requires login -> get_hosts -> connect before
@@ -5389,16 +5394,20 @@ main = do
     (Just (Aeson.String "Shrek.2001.1080p.BluRay.x265-LAMA"))
 
   -- milestone 38: only mark Imported when the deluge torrent is complete
+  -- m111: importComplete now takes a statusQueryOk Bool first — fail-closed
+  -- when the deluge status query failed
   check "m38 importComplete: matched Seeding 100 -> True"
-    (importComplete sts37 "Other Movie" Nothing) True
+    (importComplete True sts37 "Other Movie" Nothing) True
   check "m38 importComplete: matched Downloading 42.5 -> False"
-    (importComplete sts37 "Shrek 2001" (Just "Shrek 2001 1080p BluRay x265-LAMA")) False
+    (importComplete True sts37 "Shrek 2001" (Just "Shrek 2001 1080p BluRay x265-LAMA")) False
   check "m38 importComplete: progress 99.95 (not Seeding) -> True"
-    (importComplete [("X Movie", "Downloading", 99.95, 0)] "X Movie" Nothing) True
-  check "m38 importComplete: no matching torrent -> True (fallback file mode)"
-    (importComplete sts37 "Nope" Nothing) True
-  check "m38 importComplete: empty statuses -> True (deluge down)"
-    (importComplete [] "Shrek 2001" Nothing) True
+    (importComplete True [("X Movie", "Downloading", 99.95, 0)] "X Movie" Nothing) True
+  check "m38 importComplete: no matching torrent, query OK -> True (fallback file mode)"
+    (importComplete True sts37 "Nope" Nothing) True
+  check "m111 importComplete: empty statuses, query FAILED -> False (fail-closed)"
+    (importComplete False [] "Shrek 2001" Nothing) False
+  check "m111 importComplete: no match, query FAILED -> False (fail-closed)"
+    (importComplete False sts37 "Nope" Nothing) False
 
   -- m38 live: markImported gated on the live mock-deluge status
   case mPy of
@@ -5454,13 +5463,18 @@ main = do
       writeFile (m38dl </> "Shrek.2001.1080p.BluRay.x265-LAMA.mkv") "videobytes"
       env38 <- newAppEnv cfg38
       _ <- runApp env38 (loadRequestsIntoState >> loadRequestSettingsIntoState >> insertRequest r38)
-      let runMock mode act = bracket
-            (createProcess (proc "python3" [m38mock </> "mock.py", "8915", m38log, mode]))
-            (\(_, _, _, ph) -> terminateProcess ph >> waitForProcess ph)
-            (\_ -> do
-              rok <- waitForFile (m38log ++ ".ready") 40
-              if not rok then putStrLn "PASS: m38 mock phase skipped (mock did not start)" else act)
+      let runMock mode act = do
+            -- m111: remove any stale .ready from a previous mock run so
+            -- waitForFile actually waits for THIS mock to start
+            removeFile (m38log ++ ".ready") `catch` \(_ :: SomeException) -> pure ()
+            bracket
+              (createProcess (proc "python3" [m38mock </> "mock.py", "8915", m38log, mode]))
+              (\(_, _, _, ph) -> terminateProcess ph >> waitForProcess ph)
+              (\_ -> do
+                rok <- waitForFile (m38log ++ ".ready") 40
+                if not rok then putStrLn "PASS: m38 mock phase skipped (mock did not start)" else act)
       let basicOf = map (\(n, s, p, r, _, _, _, _) -> (n, s, p, r)) . either (const []) id
+          statusOkOf = either (const False) (const True)
           reqRespBody r = case r of
             Right (ResponseBuilder _ _ b) -> LBS.toStrict (toLazyByteString b)
             _ -> ""
@@ -5468,7 +5482,7 @@ main = do
             Just (rt, caps2) -> runApp env38 (routeHandler rt caps2 rq)
             Nothing          -> pure (Left (NotFound "no route"))
       runMock "half" $ do
-        _ <- runApp env38 (fetchTorrentStatuses >>= \est -> listRequests >>= markImported (basicOf est))
+        _ <- runApp env38 (fetchTorrentStatuses >>= \est -> listRequests >>= markImported (statusOkOf est) (basicOf est))
         st38a <- runApp env38 (fmap reqStatus <$> getRequest "r38")
         check "m38 live: torrent at 50% with file present -> stays Downloading"
           (either (const Nothing) id st38a) (Just Downloading)
@@ -5480,7 +5494,7 @@ main = do
           , "\"Peers\":2" `BSC.isInfixOf` reqRespBody rLive ]
           [True, True]
       runMock "full" $ do
-        _ <- runApp env38 (fetchTorrentStatuses >>= \est -> listRequests >>= markImported (basicOf est))
+        _ <- runApp env38 (fetchTorrentStatuses >>= \est -> listRequests >>= markImported (statusOkOf est) (basicOf est))
         st38b <- runApp env38 (fmap reqStatus <$> getRequest "r38")
         check "m38 live: torrent Seeding 100% with file present -> Imported"
           (either (const Nothing) id st38b) (Just Imported)

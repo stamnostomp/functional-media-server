@@ -124,8 +124,8 @@ m80TorrentFileMatch sts t rel fs =
 -- walked RECURSIVELY (Deluge saves into <downloads>/<Torrent.Name>/...);
 -- 'scanDirectory' also filters isMediaFile and returns [] for a missing
 -- dir.
-markImported :: [(Text, Text, Double, Double)] -> [Request] -> AppM ()
-markImported statuses reqs = do
+markImported :: Bool -> [(Text, Text, Double, Double)] -> [Request] -> AppM ()
+markImported statusQueryOk statuses reqs = do
   s <- getRequestSettings   -- m27: effective (saved) download dir
   let dir = T.unpack (rsDownloadDir s)
   efiles <- liftIO (try (scanDirectory False dir) :: IO (Either SomeException [FilePath]))
@@ -133,7 +133,7 @@ markImported statuses reqs = do
       toImport = [ r | r <- reqs, reqStatus r == Downloading
                      , matchesRequestDownload (reqTitle r) (reqSourceRelease r) files
                          || m80TorrentFileMatch statuses (reqTitle r) (reqSourceRelease r) files
-                     , importComplete statuses (reqTitle r) (reqSourceRelease r) ]  -- m38: only when the torrent is complete
+                     , importComplete statusQueryOk statuses (reqTitle r) (reqSourceRelease r) ]  -- m38/m111: only when the torrent is complete (fail-closed when deluge unreachable)
   mapM_ markOne toImport
   -- A request import writes media / NFO sidecars into the download dir; scan
   -- once afterwards so the library sees them without waiting for the next
@@ -339,7 +339,8 @@ listRequestsHandler _captures req = do
   all0 <- listRequests
   est <- fetchTorrentStatuses       -- m38: one Deluge query per read
   let sts = either (const []) id est   -- m92: keep graceful-[] but remember the error
-  markImported (basicStatuses sts) all0
+      statusOk = either (const False) (const True) est  -- m111: fail-closed import
+  markImported statusOk (basicStatuses sts) all0
   all' <- listRequests
   let all'' = attachLiveProgress sts all'   -- m37: live Deluge progress/state/seeds/peers on rows
   let isAdminUser = maybe True isAdmin mUser  -- open mode (no user) sees all
@@ -369,7 +370,8 @@ getRequestHandler captures req = do
   all0 <- listRequests
   est <- fetchTorrentStatuses       -- m38: one Deluge query per read
   let sts = either (const []) id est
-  markImported (basicStatuses sts) all0
+      statusOk = either (const False) (const True) est  -- m111: fail-closed import
+  markImported statusOk (basicStatuses sts) all0
   m <- getRequest rid
   case m of
     Nothing -> throwError (NotFound ("no request with id " <> rid))

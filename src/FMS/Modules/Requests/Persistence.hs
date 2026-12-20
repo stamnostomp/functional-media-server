@@ -16,7 +16,8 @@ import qualified Data.ByteString.Lazy as LBS
 import Data.HashMap.Strict (HashMap)
 import qualified Data.HashMap.Strict as HM
 import Data.Text (Text)
-import System.Directory (doesFileExist)
+import System.Directory (doesFileExist, renameFile)
+import System.FilePath ((<.>))
 
 import FMS.Modules.Requests.Types (Request (..), RequestSettings (..))
 
@@ -24,6 +25,9 @@ import FMS.Modules.Requests.Types (Request (..), RequestSettings (..))
 -- JSON object mapping request id -> request (LOWERCASE persisted keys).
 -- A missing or unreadable file yields an empty map -- best-effort, never
 -- fatal. Strict read ('BS.readFile', like the other modules).
+-- m111: individual records that fail to parse are SKIPPED (collected via
+-- 'parseEither' per value) instead of wiping the whole map -- one corrupt
+-- entry must not destroy every other request.
 loadRequests :: FilePath -> IO (HashMap Text Request)
 loadRequests path = do
   exists <- doesFileExist path
@@ -36,14 +40,20 @@ loadRequests path = do
         Right bytes ->
           case Aeson.decode (LBS.fromStrict bytes) :: Maybe (HashMap Text Aeson.Value) of
             Nothing -> HM.empty
-            Just m  ->
-              case traverse (parseEither requestFromPersist) m of
-                Left _    -> HM.empty
-                Right reqs -> reqs
+            Just m  -> HM.fromList
+              [ (rid, req)
+              | (rid, v) <- HM.toList m
+              , Right req <- [parseEither requestFromPersist v]
+              ]
 
 -- | Persist the whole request map as a bare JSON object (lowercase keys).
+-- m111: atomic write — write to a temp file first, then rename (atomic on
+-- POSIX), so a crash mid-write cannot corrupt the existing requests.json.
 saveRequests :: FilePath -> HashMap Text Request -> IO ()
-saveRequests path reqs = LBS.writeFile path (Aeson.encode (HM.map requestToPersist reqs))
+saveRequests path reqs = do
+  let tmpPath = path <.> "tmp"
+  LBS.writeFile tmpPath (Aeson.encode (HM.map requestToPersist reqs))
+  renameFile tmpPath path
 
 -- | Persistence JSON uses lowercase keys (unlike the PascalCase API JSON);
 -- the two shapes are converted explicitly here so old files and API

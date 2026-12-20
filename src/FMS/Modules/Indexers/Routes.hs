@@ -264,8 +264,8 @@ searchHandler _captures req = do
       -- m66: flatten + dedupe (same release can match several queries),
       -- then sort by seeders so the [RECOMMENDED] row is still the best
       results = [ releaseJson i r
-                | (i, r) <- sortReleasesBySeeders
-                    (dedupeReleases [ (i, r) | (i, Right rels) <- okPairs, r <- rels ]) ]
+                | (i, r) <- dedupeReleases
+                    (sortReleasesBySeeders [ (i, r) | (i, Right rels) <- okPairs, r <- rels ]) ]
       -- one error per indexer (first failure wins) -- the object would
       -- collapse duplicate keys anyway, but be explicit
       errors = nub [ (indexerId i, T.pack msg) | (i, Left msg) <- errPairs ]

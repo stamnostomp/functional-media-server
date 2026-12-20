@@ -6,7 +6,6 @@ module FMS.Modules.Torrents.Client
   , resumeTorrentBody
   , reannounceTorrentBody
   , removeTorrentBody
-  , rpcVoidOk
   , libtorrentVersionBody
   , listTorrentsIO
   , connectionStatusIO
@@ -53,6 +52,7 @@ import FMS.Modules.Requests.Push
   , postJson
   , rpcResult
   , rpcResultOk
+  , rpcVoidOk
   )
 import FMS.Modules.Torrents.Types (ConnectionStatus (..), Torrent (..))
 
@@ -198,26 +198,6 @@ sessionOp manager delugeUrl cookie body = do
     Right (rbody, _)
       | rpcResultOk (rpcResult rbody) -> pure (Right (fromMaybe Aeson.Null (rpcResult rbody)))
       | otherwise -> pure (Left "deluge rpc returned no result")
-
--- | Pure: a JSON-RPC response is OK for a VOID op when it carries a
--- "result" key — even @null@: deluge returns @null@ on success for
--- core.pause_torrent / core.resume_torrent / core.force_reannounce /
--- core.remove_torrent (rpcResultOk alone would reject those as
--- failures). A non-null "error" is always a failure.
-rpcVoidOk :: LBS.ByteString -> Either String ()
-rpcVoidOk b =
-  case Aeson.decode b of
-    Just (Aeson.Object o) ->
-      let mErr = KeyMap.lookup (Key.fromText "error") o
-          hasRes = case KeyMap.lookup (Key.fromText "result") o of
-            Just _  -> True
-            Nothing -> False
-      in case mErr of
-           Just (Aeson.String e) -> Left (T.unpack e)
-           Just Aeson.Null       -> if hasRes then Right () else Left "deluge rpc returned no result"
-           Just _                -> Left "deluge rpc error"
-           Nothing               -> if hasRes then Right () else Left "deluge rpc returned no result"
-    _ -> Left "deluge rpc returned no result"
 
 -- | Like 'sessionOp' but for void ops whose success result is null.
 sessionOpVoid :: Manager -> Text -> Maybe Text -> Value -> IO (Either String ())

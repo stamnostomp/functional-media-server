@@ -34,6 +34,7 @@ module FMS.Modules.Requests.Push
   , postJson
   , rpcResult
   , rpcResultOk
+  , rpcVoidOk
   ) where
 
 import Control.Exception (SomeException, try)
@@ -235,6 +236,28 @@ rpcResultOk r = case r of
   Just _  -> True
   Nothing -> False
 
+-- | Pure: a JSON-RPC response is OK for a VOID op when it carries a
+-- "result" key — even @null@: deluge returns @null@ on success for
+-- core.pause_torrent / core.resume_torrent / core.force_reannounce /
+-- core.remove_torrent (rpcResultOk alone would reject those as
+-- failures). A non-null "error" is always a failure.
+-- (m111: moved here from Torrents/Client.hs so Push.hs can use it too
+-- without a circular import.)
+rpcVoidOk :: LBS.ByteString -> Either String ()
+rpcVoidOk b =
+  case Aeson.decode b of
+    Just (Aeson.Object o) ->
+      let mErr = KeyMap.lookup (Key.fromText "error") o
+          hasRes = case KeyMap.lookup (Key.fromText "result") o of
+            Just _  -> True
+            Nothing -> False
+      in case mErr of
+           Just (Aeson.String e) -> Left (T.unpack e)
+           Just Aeson.Null       -> if hasRes then Right () else Left "deluge rpc returned no result"
+           Just _                -> Left "deluge rpc error"
+           Nothing               -> if hasRes then Right () else Left "deluge rpc returned no result"
+    _ -> Left "deluge rpc returned no result"
+
 -- | POST a JSON body (optionally with a Cookie header); returns the
 -- response body and the session cookie from Set-Cookie.
 postJson :: Manager -> Text -> Maybe Text -> Value -> IO (Either String (LBS.ByteString, Maybe Text))
@@ -383,7 +406,24 @@ pushRequest delugeUrl delugePassword downloadDir mMagnet mDownloadUrl title trac
                       , Just (Aeson.String tid) <- rpcResult body -> do
                           _ <- postJson manager delugeUrl cookie (delugeSetTrackersBody tid trackers 5)
                           pure (Right ())
-                    _ -> pure (rpcOk er)
+                    _ ->
+                      -- m111: magnet add failed — when a .torrent download
+                      -- URL is also available, try add_torrent_file before
+                      -- giving up (some indexers' magnets are dead but the
+                      -- .torrent is fine)
+                      case (rpcOk er, mDownloadUrl) of
+                        (Right (), _) -> pure (Right ())
+                        (Left magnetErr, Just u) -> do
+                          ef <- fetchSource u
+                          case ef of
+                            Left _ -> pure (Left magnetErr)
+                            Right bytes -> do
+                              er2 <- postJson manager delugeUrl cookie
+                                (delugeAddFileBody (T.pack (slug <.> "torrent")) (base64Encode bytes) downloadDir trackers 4)
+                              case rpcOk er2 of
+                                Right () -> pure (Right ())
+                                Left _   -> pure (Left magnetErr)
+                        (Left magnetErr, Nothing) -> pure (Left magnetErr)
                 Nothing -> case mDownloadUrl of
                   Just u -> do
                     ef <- fetchSource u
@@ -415,11 +455,15 @@ pushRequest delugeUrl delugePassword downloadDir mMagnet mDownloadUrl title trac
       if rpcResultOk (rpcResult body)
         then Right ()
         else Left "deluge rpc returned no result"
+    -- m111: the fallback writes the magnet/torrent into the download dir
+    -- for MANUAL pickup, but nothing is actually downloading -- return Left
+    -- so pushAndAdvance marks the request Failed with a clear error instead
+    -- of Downloading (fake success).
     writeFallback =
       case mMagnet of
         Just mag -> do
           BS.writeFile (downloadDir </> (slug <.> "magnet")) (TE.encodeUtf8 mag)
-          pure (Right ())
+          pure (Left "deluge unreachable - wrote magnet to download dir for manual pickup")
         Nothing -> case mDownloadUrl of
           Just u -> do
             ef <- fetchSource u
@@ -427,7 +471,7 @@ pushRequest delugeUrl delugePassword downloadDir mMagnet mDownloadUrl title trac
               Left err -> pure (Left err)
               Right bytes -> do
                 BS.writeFile (downloadDir </> (slug <.> "torrent")) bytes
-                pure (Right ())
+                pure (Left "deluge unreachable - wrote torrent to download dir for manual pickup")
           Nothing -> pure (Left "no download source")
 
 -- | m80/m104: core.set_config body that re-asserts the client settings FMS
@@ -708,8 +752,12 @@ delugeForceReannounce delugeUrl delugePassword hash = do
                     _ <- postJson manager delugeUrl cookie (delugeConnectBody (T.pack hid) 3)
                     _ <- postJson manager delugeUrl cookie (delugeSetConfigBody 4)
                     pure ()
-            _ <- postJson manager delugeUrl cookie (delugeForceReannounceBody 5 hash)
-            pure (Right ())
+            -- m111: check the RPC result — fail loudly when force_reannounce
+            -- fails instead of unconditionally returning Right ()
+            eRA <- postJson manager delugeUrl cookie (delugeForceReannounceBody 5 hash)
+            case eRA of
+              Left err -> pure (Left err)
+              Right (rbody, _) -> pure (rpcVoidOk rbody)
           _ -> pure (Left "deluge auth.login failed")
   case eres of
     Left (e :: SomeException) -> pure (Left ("http failed: " ++ show e))
@@ -747,18 +795,35 @@ delugeReaddTorrent delugeUrl delugePassword downloadDir magnet hash trackers = d
                     _ <- postJson manager delugeUrl cookie (delugeConnectBody (T.pack hid) 3)
                     _ <- postJson manager delugeUrl cookie (delugeSetConfigBody 4)
                     pure ()
-            _ <- postJson manager delugeUrl cookie
+            -- m111: check each critical RPC call — fail loudly on error
+            -- instead of unconditionally returning Right ()
+            eRemove <- postJson manager delugeUrl cookie
                    (object [ "method" .= ("core.remove_torrent" :: Text)
                            , "params" .= [Aeson.toJSON hash, Aeson.toJSON False]
                            , "id" .= (5 :: Int) ])
-            _ <- postJson manager delugeUrl cookie (delugeAddMagnetBody magnet downloadDir trackers 6)
-            _ <- postJson manager delugeUrl cookie (delugeSetTrackersBody hash trackers 7)
-            _ <- postJson manager delugeUrl cookie (delugeForceReannounceBody 8 hash)
-            _ <- postJson manager delugeUrl cookie
-                   (object [ "method" .= ("core.resume_torrent" :: Text)
-                           , "params" .= [[hash]]
-                           , "id" .= (9 :: Int) ])
-            pure (Right ())
+            case eRemove of
+              Left err -> pure (Left ("remove_torrent: " ++ err))
+              Right (rbody, _) ->
+                case rpcVoidOk rbody of
+                  Left err -> pure (Left ("remove_torrent: " ++ err))
+                  Right () -> do
+                    eAdd <- postJson manager delugeUrl cookie (delugeAddMagnetBody magnet downloadDir trackers 6)
+                    case eAdd of
+                      Left err -> pure (Left ("add_torrent_magnet: " ++ err))
+                      Right (abody, _) ->
+                        if rpcResultOk (rpcResult abody)
+                          then do
+                            -- best-effort: set_trackers, force_reannounce, resume
+                            _ <- postJson manager delugeUrl cookie (delugeSetTrackersBody hash trackers 7)
+                            _ <- postJson manager delugeUrl cookie (delugeForceReannounceBody 8 hash)
+                            eResume <- postJson manager delugeUrl cookie
+                                   (object [ "method" .= ("core.resume_torrent" :: Text)
+                                           , "params" .= [[hash]]
+                                           , "id" .= (9 :: Int) ])
+                            case eResume of
+                              Left err -> pure (Left ("resume_torrent: " ++ err))
+                              Right (rbody2, _) -> pure (rpcVoidOk rbody2)
+                          else pure (Left "add_torrent_magnet: deluge rpc returned no result")
           _ -> pure (Left "deluge auth.login failed")
   case eres of
     Left (e :: SomeException) -> pure (Left ("http failed: " ++ show e))
@@ -768,9 +833,12 @@ delugeReaddTorrent delugeUrl delugePassword downloadDir magnet hash trackers = d
 -- Deluge torrent matches (by title/release name), only when it is complete
 -- (progress >= 99.9 or state Seeding) -- Deluge creates the file
 -- immediately and fills it progressively. When no torrent matches (fallback
--- file mode, Deluge down), keep the file-exists behavior.
-importComplete :: [(Text, Text, Double, Double)] -> Text -> Maybe Text -> Bool
-importComplete statuses title mRelease =
+-- file mode), keep the file-exists behavior -- BUT only when the status
+-- query actually succeeded ('statusQueryOk'). m111: fail-closed -- when
+-- Deluge is unreachable the status list is empty, and an empty list must
+-- NOT mark any matching file (even partial) as Imported.
+importComplete :: Bool -> [(Text, Text, Double, Double)] -> Text -> Maybe Text -> Bool
+importComplete statusQueryOk statuses title mRelease =
   case matchTorrentProgress title mRelease statuses of
     Just (p, st) -> p >= 99.9 || st == "Seeding"
-    Nothing      -> True
+    Nothing      -> statusQueryOk

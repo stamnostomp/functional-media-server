@@ -9,6 +9,7 @@ module FMS.Modules.Trackers.Types
 import Data.Aeson (FromJSON (..), ToJSON (..), Value, object, withObject, (.:), (.:?), (.!=), (.=))
 import qualified Data.Aeson as Aeson
 import Data.List (nubBy, sortBy)
+import Data.Maybe (fromMaybe)
 import Data.Ord (Down (..), comparing)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -76,9 +77,12 @@ instance ToJSON Release where
 -- | Default search-result order (m25): seeders descending, missing
 -- seeders last; ties broken by size descending. Generic in the payload so
 -- it can sort @[(Indexer, Release)]@ pairs too.
+-- m111: Nothing (unknown seeders) sorts as -1, Just 0 sorts as 0 — so a
+-- release explicitly reported as 0 seeders ranks BELOW one with unknown
+-- seeders (a 0-seeder release can never download; unknown might be fine).
 sortReleasesBySeeders :: [(a, Release)] -> [(a, Release)]
 sortReleasesBySeeders =
-  sortBy (comparing (\( _, r) -> (Down (relSeeders r), Down (relSizeBytes r))))
+  sortBy (comparing (\( _, r) -> (Down (fromMaybe (-1) (relSeeders r)), Down (relSizeBytes r))))
 
 -- | m66: dedupe releases by LOWERCASED title, keeping the FIRST
 -- occurrence. Used when one /Indexers/Search runs several queries (the

@@ -2,28 +2,32 @@
 
 -- | Low-level FFI bindings to the thin C wrapper around
 -- libtorrent-rasterbar (@cbits\/lt_wrapper.cpp@, ABI declared in
--- @cbits\/lt_wrapper.h@). See @docs\/libtorrent-integration.org@, phase 1.
+-- @cbits\/lt_wrapper.h@). See @docs\/libtorrent-integration.org@,
+-- phases 1-2.
 --
 -- This module is internal plumbing: raw 'Ptr' handles must never escape
 -- "FMS.Modules.Torrent.Client", which owns them via 'ForeignPtr'
 -- finalizers and exposes a safe API. Feature modules should import the
 -- Client, not this module.
 --
--- The 'LtStatus' 'Storable' instance mirrors @lt_status_t@ from
--- @cbits\/lt_wrapper.h@; the C++ side pins the same layout with
--- @static_assert@s, so any drift fails the build rather than corrupting
--- memory.
+-- The 'LtStatus' and 'LtSessionStats' 'Storable' instances mirror
+-- @lt_status_t@ \/ @lt_session_stats_t@ from @cbits\/lt_wrapper.h@; the
+-- C++ side pins the same layouts with @static_assert@s, so any drift
+-- fails the build rather than corrupting memory.
 module FMS.Modules.Torrent.FFI
   ( -- * Opaque session handle
     LtSession
     -- * Torrent status snapshot (read-only, filled by the C wrapper)
   , LtStatus (..)
+    -- * Session stats snapshot (read-only, filled by the C wrapper)
+  , LtSessionStats (..)
     -- * Session lifecycle
   , c_lt_session_create
   , c_lt_session_destroy
   , c_lt_session_destroy_finalizer
     -- * Torrent operations
   , c_lt_add_magnet
+  , c_lt_add_torrent_file
   , c_lt_torrent_count
   , c_lt_get_torrents
   , c_lt_free_torrents
@@ -32,9 +36,16 @@ module FMS.Modules.Torrent.FFI
   , c_lt_resume_torrent
   , c_lt_remove_torrent
   , c_lt_force_reannounce
+  , c_lt_torrent_set_trackers
+  , c_lt_torrent_move_storage
     -- * Settings
   , c_lt_set_rate_limits
   , c_lt_set_dht
+  , c_lt_set_upload_limit
+  , c_lt_set_download_limit
+  , c_lt_set_listen_port
+    -- * Session stats
+  , c_lt_get_session_stats
     -- * Errors and memory
   , c_lt_last_error
   , c_lt_free_string
@@ -123,6 +134,58 @@ instance Storable LtStatus where
   -- refuse to silently produce a malformed struct.
   poke _ _ = error "FMS.Modules.Torrent.FFI.poke: LtStatus is read-only (filled by lt_wrapper.cpp)"
 
+-- | Read-only session-wide statistics snapshot, filled by
+-- @lt_get_session_stats@ (phase 2). Totals are payload bytes since
+-- session start; rates are sums of per-torrent payload rates
+-- (bytes\/sec); DHT counters are 0 when DHT is disabled.
+data LtSessionStats = LtSessionStats
+  { lssTotalDownload :: Double  -- ^ payload bytes received
+  , lssTotalUpload   :: Double  -- ^ payload bytes sent
+  , lssDownRate      :: Int     -- ^ payload bytes\/sec, all torrents
+  , lssUpRate        :: Int     -- ^ payload bytes\/sec, all torrents
+  , lssNumPeers      :: Int     -- ^ connected peers, session-wide
+  , lssNumTorrents   :: Int     -- ^ torrents in the session
+  , lssDhtNodes      :: Int     -- ^ DHT routing table nodes
+  , lssDhtTorrents   :: Int     -- ^ torrents tracked in the DHT
+  } deriving (Eq, Show)
+
+-- | Layout contract with @lt_session_stats_t@ (see static_asserts in
+-- @cbits\/lt_wrapper.cpp@):
+--
+-- > offset  0  double total_download
+-- > offset  8  double total_upload
+-- > offset 16  int download_rate
+-- > offset 20  int upload_rate
+-- > offset 24  int num_peers
+-- > offset 28  int num_torrents
+-- > offset 32  int dht_nodes
+-- > offset 36  int dht_torrents
+-- > size   40  alignment 8
+instance Storable LtSessionStats where
+  sizeOf _ = 40
+  alignment _ = 8
+  peek p = do
+    td <- peekByteOff p 0
+    tu <- peekByteOff p 8
+    dr <- peekByteOff p 16
+    ur <- peekByteOff p 20
+    np <- peekByteOff p 24
+    nt <- peekByteOff p 28
+    dn <- peekByteOff p 32
+    dt <- peekByteOff p 36
+    pure LtSessionStats
+      { lssTotalDownload = realToFrac (td :: CDouble)
+      , lssTotalUpload   = realToFrac (tu :: CDouble)
+      , lssDownRate      = fromIntegral (dr :: CInt)
+      , lssUpRate        = fromIntegral (ur :: CInt)
+      , lssNumPeers      = fromIntegral (np :: CInt)
+      , lssNumTorrents   = fromIntegral (nt :: CInt)
+      , lssDhtNodes      = fromIntegral (dn :: CInt)
+      , lssDhtTorrents   = fromIntegral (dt :: CInt)
+      }
+  -- Read-only, like LtStatus: only the C wrapper writes this struct.
+  poke _ _ = error "FMS.Modules.Torrent.FFI.poke: LtSessionStats is read-only (filled by lt_wrapper.cpp)"
+
 -- Session lifecycle ---------------------------------------------------------
 
 -- | Create a session. @download_dir@ is the default save path;
@@ -148,6 +211,12 @@ foreign import ccall safe "lt_wrapper.h &lt_session_destroy"
 -- string (free with 'c_lt_free_string'), or 'nullPtr' on failure.
 foreign import ccall safe "lt_wrapper.h lt_add_magnet"
   c_lt_add_magnet :: Ptr LtSession -> CString -> CString -> IO CString
+
+-- | Add a .torrent file from disk; third argument is an optional save
+-- path ('nullPtr' = session default). Returns a malloc'd hex info-hash
+-- string (free with 'c_lt_free_string'), or 'nullPtr' on failure.
+foreign import ccall safe "lt_wrapper.h lt_add_torrent_file"
+  c_lt_add_torrent_file :: Ptr LtSession -> CString -> CString -> IO CString
 
 -- | Number of torrents in the session.
 foreign import ccall safe "lt_wrapper.h lt_torrent_count"
@@ -188,6 +257,17 @@ foreign import ccall safe "lt_wrapper.h lt_remove_torrent"
 foreign import ccall safe "lt_wrapper.h lt_force_reannounce"
   c_lt_force_reannounce :: Ptr LtSession -> CString -> IO CInt
 
+-- | Add announce trackers to a torrent: an array of @count@ C strings
+-- (existing trackers are kept, duplicates ignored).
+-- Returns 0 = ok, 1 = not found, -1 = error.
+foreign import ccall safe "lt_wrapper.h lt_torrent_set_trackers"
+  c_lt_torrent_set_trackers :: Ptr LtSession -> CString -> Ptr CString -> CInt -> IO CInt
+
+-- | Move a torrent's storage to a new directory (asynchronous move,
+-- destination files replaced). Returns 0 = ok, 1 = not found, -1 = error.
+foreign import ccall safe "lt_wrapper.h lt_torrent_move_storage"
+  c_lt_torrent_move_storage :: Ptr LtSession -> CString -> CString -> IO CInt
+
 -- Settings ------------------------------------------------------------------
 
 -- | Set session rate limits in bytes\/sec; <= 0 means unlimited.
@@ -198,6 +278,29 @@ foreign import ccall safe "lt_wrapper.h lt_set_rate_limits"
 -- | Enable\/disable DHT. Returns 0 = ok, -1 = error.
 foreign import ccall safe "lt_wrapper.h lt_set_dht"
   c_lt_set_dht :: Ptr LtSession -> CInt -> IO CInt
+
+-- | Set the session upload limit in bytes\/sec; <= 0 means unlimited.
+-- Returns 0 = ok, -1 = error.
+foreign import ccall safe "lt_wrapper.h lt_set_upload_limit"
+  c_lt_set_upload_limit :: Ptr LtSession -> CInt -> IO CInt
+
+-- | Set the session download limit in bytes\/sec; <= 0 means unlimited.
+-- Returns 0 = ok, -1 = error.
+foreign import ccall safe "lt_wrapper.h lt_set_download_limit"
+  c_lt_set_download_limit :: Ptr LtSession -> CInt -> IO CInt
+
+-- | Rebind the listen port (1..65535; VPN forwarded-port changes).
+-- Returns 0 = ok, -1 = error.
+foreign import ccall safe "lt_wrapper.h lt_set_listen_port"
+  c_lt_set_listen_port :: Ptr LtSession -> CInt -> IO CInt
+
+-- Session stats -------------------------------------------------------------
+
+-- | Fill the out-pointer with session-wide statistics. Blocks briefly
+-- (up to ~2s) waiting for libtorrent's stats alert.
+-- Returns 0 = ok, -1 = error.
+foreign import ccall safe "lt_wrapper.h lt_get_session_stats"
+  c_lt_get_session_stats :: Ptr LtSession -> Ptr LtSessionStats -> IO CInt
 
 -- Errors and memory ---------------------------------------------------------
 

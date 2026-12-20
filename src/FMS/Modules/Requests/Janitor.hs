@@ -5,23 +5,28 @@ module FMS.Modules.Requests.Janitor
   , cooldownElapsed
   ) where
 
--- | m82/m110: requests janitor thread. Every 60s it asks Deluge for the rich
--- torrent statuses (name/state/progress/rate/seeds/peers/copies) and, for
--- every Downloading request whose live torrent matches but has ~0 progress
--- AND 0 connected seeds/copies, recovers it at most once per 30 minutes per
--- request (m102; was 10). m110: when the stalled torrent STILL EXISTS in
--- deluge the janitor now calls core.force_reannounce on it instead of
--- removing + re-adding — TorrentDay's tracker (td.jumbohostpro.eu, passkey
--- in the announce URL) returns the FULL peer list only on the FIRST
--- announce per (passkey, info_hash) per ~1800s window, and the server
--- shares the desktop's passkey, so a re-add that loses the race gets HTTP
--- 200 "Announce OK" with an EMPTY peer list and the torrent stalls at 0
--- real copies. Only when the torrent is MISSING from deluge does the
+-- | m82/m110: requests janitor thread. Every 60s it asks the native
+-- libtorrent session for the rich torrent statuses
+-- (name/state/progress/rate/seeds/peers/copies) and, for every Downloading
+-- request whose live torrent matches but has ~0 progress AND 0 connected
+-- seeds/copies, recovers it at most once per 30 minutes per request
+-- (m102; was 10). m110: when the stalled torrent STILL EXISTS in the
+-- session the janitor calls forceReannounce on it instead of removing +
+-- re-adding — TorrentDay's tracker (td.jumbohostpro.eu, passkey in the
+-- announce URL) returns the FULL peer list only on the FIRST announce per
+-- (passkey, info_hash) per ~1800s window, and the server shares the
+-- desktop's passkey, so a re-add that loses the race gets HTTP 200
+-- "Announce OK" with an EMPTY peer list and the torrent stalls at 0 real
+-- copies. Only when the torrent is MISSING from the session does the
 -- janitor fall back to the remove + re-add path.
+--
+-- Phase 3 (docs/libtorrent-integration.org): the status poll and recovery
+-- actions are in-process FFI calls through the shared TorrentClient — no
+-- Deluge HTTP/JSON-RPC anymore.
 
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Exception (SomeException, catch)
-import Control.Monad (forever, unless, void, when)
+import Control.Monad (forever, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Reader (ask)
 import Data.HashMap.Strict (HashMap)
@@ -34,15 +39,16 @@ import Data.Time.Clock (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
 
 import FMS.Core.Monad (AppEnv, AppM, logInfo, logWarn, runApp)
 import FMS.Modules.AnnounceTrackers (currentAnnounceTrackers)
-import FMS.Modules.Requests.Monad (MonadRequests (..), getRequestSettings)
+import FMS.Modules.Requests.Monad (MonadRequests (..), getTorrentClient)
 import FMS.Modules.Requests.Push
   ( btihFromMagnet
-  , delugeForceReannounce
-  , delugeReaddTorrent
-  , delugeTorrentStatusesRich
+  , forceReannounce
+  , readdTorrent
+  , torrentStatusesRich
   , matchesTorrentTitle
   )
-import FMS.Modules.Requests.Types (Request (..), RequestSettings (..), RequestStatus (..))
+import FMS.Modules.Requests.Types (Request (..), RequestStatus (..))
+import FMS.Modules.Torrent.Client (TorrentClient)
 
 -- | Stalled-torrent threshold: progress below 0.5% with 0 connected seeds.
 stalledProgress :: Double
@@ -60,14 +66,14 @@ recoveryCooldownSecs = 1800
 
 -- | m110: recovery action for a stalled request.
 data StallAction
-  = ForceReannounce  -- ^ torrent still exists in deluge: core.force_reannounce it
-  | Readd            -- ^ torrent missing from deluge: remove + re-add the magnet
+  = ForceReannounce  -- ^ torrent still exists in the session: forceReannounce it
+  | Readd            -- ^ torrent missing from the session: remove + re-add the magnet
   deriving (Eq, Show)
 
 -- | Pure (m110): decide the recovery action for a request.
--- @torrentPresent@ = the request's torrent still exists in deluge;
+-- @torrentPresent@ = the request's torrent still exists in the session;
 -- @stalled@ = it is stalled (live progress below 'stalledProgress' with 0
--- seeds/copies; a torrent missing from deluge counts as stalled).
+-- seeds/copies; a torrent missing from the session counts as stalled).
 -- Healthy requests get 'Nothing'; a present stalled torrent gets
 -- 'ForceReannounce' (re-announcing the existing torrent does not burn
 -- TorrentDay's one-shot peer-list announce); a missing torrent gets 'Readd'.
@@ -101,50 +107,50 @@ janitorLoop env ref = forever $ do
 
 janitorPass :: IORef (HashMap Text UTCTime) -> AppM ()
 janitorPass ref = do
-  s <- getRequestSettings
-  unless (T.null (rsDelugeUrl s)) $ do
-    reqs <- listRequests
-    eres <- liftIO (delugeTorrentStatusesRich (rsDelugeUrl s) (rsDelugePassword s))
-    case eres of
-      Left _ -> pure ()
-      Right sts -> do
-        trackers <- currentAnnounceTrackers
-        now <- liftIO getCurrentTime
-        let dir = T.unpack (rsDownloadDir s)
-            downloading = [ r | r <- reqs, reqStatus r == Downloading, isJust (reqMagnet r) ]
-        mapM_ (recoverOne s dir trackers sts ref now) downloading
+  ec <- getTorrentClient
+  case ec of
+    Left _ -> pure ()   -- client disabled/unavailable: nothing to recover
+    Right client -> do
+      reqs <- listRequests
+      eres <- liftIO (torrentStatusesRich client)
+      case eres of
+        Left _ -> pure ()
+        Right sts -> do
+          trackers <- currentAnnounceTrackers
+          now <- liftIO getCurrentTime
+          let downloading = [ r | r <- reqs, reqStatus r == Downloading, isJust (reqMagnet r) ]
+          mapM_ (recoverOne client trackers sts ref now) downloading
 
 -- | One stalled-download recovery attempt for a request.
 recoverOne
-  :: RequestSettings
-  -> FilePath
+  :: TorrentClient
   -> [Text]
   -> [(Text, Text, Double, Double, Int, Int, Double, Double)]
   -> IORef (HashMap Text UTCTime)
   -> UTCTime
   -> Request
   -> AppM ()
-recoverOne s dir trackers sts ref now r =
+recoverOne client trackers sts ref now r =
   case matchRich (reqTitle r) (reqSourceRelease r) sts of
     Just (_name, _state, prog, _rate, seeds, _peers, copies, _done) ->
       runAction (stallAction True (prog < stalledProgress && (seeds == 0 || copies == 0)))
-    -- m110: no matching torrent in deluge -> missing = stalled -> re-add
+    -- m110: no matching torrent in the session -> missing = stalled -> re-add
     Nothing ->
       runAction (stallAction False True)
   where
     runAction Nothing            = pure ()
-    runAction (Just ForceReannounce) = tryForceReannounce s ref now r
-    runAction (Just Readd)           = tryReadd s dir trackers ref now r
+    runAction (Just ForceReannounce) = tryForceReannounce client ref now r
+    runAction (Just Readd)           = tryReadd client trackers ref now r
 
--- | m110: force_reannounce the EXISTING stalled torrent (no re-add) at most
+-- | m110: forceReannounce the EXISTING stalled torrent (no re-add) at most
 -- once per cooldown window per request.
-tryForceReannounce :: RequestSettings -> IORef (HashMap Text UTCTime) -> UTCTime -> Request -> AppM ()
-tryForceReannounce s ref now r = do
+tryForceReannounce :: TorrentClient -> IORef (HashMap Text UTCTime) -> UTCTime -> Request -> AppM ()
+tryForceReannounce client ref now r = do
   last <- liftIO (readIORef ref)
   when (cooldownElapsed last now (reqId r)) $
     case reqMagnet r >>= btihFromMagnet of
       Just hash -> do
-        eres <- liftIO (delugeForceReannounce (rsDelugeUrl s) (rsDelugePassword s) hash)
+        eres <- liftIO (forceReannounce client hash)
         case eres of
           Right () -> do
             liftIO (modifyIORef' ref (HM.insert (reqId r) now))
@@ -154,13 +160,13 @@ tryForceReannounce s ref now r = do
       Nothing -> pure ()
 
 -- | Re-add at most once per cooldown window per request.
-tryReadd :: RequestSettings -> FilePath -> [Text] -> IORef (HashMap Text UTCTime) -> UTCTime -> Request -> AppM ()
-tryReadd s dir trackers ref now r = do
+tryReadd :: TorrentClient -> [Text] -> IORef (HashMap Text UTCTime) -> UTCTime -> Request -> AppM ()
+tryReadd client trackers ref now r = do
   last <- liftIO (readIORef ref)
   when (cooldownElapsed last now (reqId r)) $
     case (reqMagnet r, reqMagnet r >>= btihFromMagnet) of
       (Just mag, Just hash) -> do
-        eres <- liftIO (delugeReaddTorrent (rsDelugeUrl s) (rsDelugePassword s) dir mag hash trackers)
+        eres <- liftIO (readdTorrent client mag hash trackers)
         case eres of
           Right () -> do
             liftIO (modifyIORef' ref (HM.insert (reqId r) now))

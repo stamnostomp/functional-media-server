@@ -7,12 +7,13 @@ import FMS.Core.Module (Module (..))
 import FMS.Modules.Torrents.Monad (MonadTorrents (..))
 import FMS.Modules.Torrents.Routes (torrentsRoutes)
 
--- | The Torrents API module: FMS itself is the single owner of the Deluge
--- connection (the dashboard UI never talks to Deluge directly; it calls
--- these routes, and every call uses the effective request settings from
--- FMS.Modules.Requests.Monad). This fixes "fms and deluge can't see each
--- other": all Deluge traffic goes through FMS. No module state of its
--- own -- the effective settings live under "requests.settings".
+-- | The Torrents API module: FMS itself is the single owner of the
+-- native libtorrent session (the dashboard UI never talks to a torrent
+-- daemon directly; it calls these routes, and every call uses the
+-- shared client from FMS.Modules.Requests.Monad.getTorrentClient).
+-- Replaces the old Deluge HTTP layer (docs/libtorrent-integration.org,
+-- phase 4). No module state of its own -- the session lives under
+-- "torrent.client" in the typed state registry.
 torrentsModule :: Module
 torrentsModule = Module
   { moduleName   = "torrents"

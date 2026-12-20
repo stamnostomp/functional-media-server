@@ -101,6 +101,7 @@ cliUsage = unlines
   , "  --torrent-test MAGNET   libtorrent PoC: add magnet, poll status every 2s for 30s, exit"
   , "  (env FMS_TORRENT_DOWNLOAD_DIR  torrent-test save dir; default FMS_DOWNLOAD_DIR or ./downloads)"
   , "  (env FMS_TORRENT_LISTEN_PORT   torrent-test listen port; default 44668)"
+  , "  (env FMS_TORRENT_FORWARDED_PORT_FILE  gluetun forwarded_port file for torrent-test; default ./var/gluetun/forwarded_port, overrides listen port when readable)"
   , "  (env FMS_JACKETT_URL / FMS_JACKETT_API_KEY   Jackett tracker to seed on first boot; m20b)"
   , "  (env FMS_DELUGE_URL / FMS_DELUGE_PASSWORD    Deluge web JSON-RPC push target; m20b)"
   , "  (env FMS_DOWNLOAD_DIR                        download dir, also a library folder; default <stateDir>/downloads)"

@@ -1,0 +1,138 @@
+#+TITLE: libtorrent Integration — Phase 2 Implementation Notes
+#+AUTHOR: stamno
+#+DATE: 2026-12-19
+#+STARTUP: overview
+
+* Status
+
+Phase 2 (core operations) of
+[[file:libtorrent-integration.org][libtorrent-integration.org]] is
+*implemented, awaiting remote build*. Written in a sandbox without
+GHC/nix; every libtorrent API used below was verified against the exact
+pinned v2.0.15 headers (GitHub tag v2.0.15), continuing the phase 1
+build lessons (C types with ~(..)~, no ~lt::aux::*~ internals).
+
+* What was added
+
+| File | Change |
+|------+--------|
+| ~cbits/lt_wrapper.h~ | ~lt_session_stats_t~ struct + 7 new function declarations |
+| ~cbits/lt_wrapper.cpp~ | implementations + layout static_asserts for ~lt_session_stats_t~ |
+| ~src/FMS/Modules/Torrent/FFI.hs~ | 7 new foreign imports + ~Storable LtSessionStats~ |
+| ~src/FMS/Modules/Torrent/Client.hs~ | safe wrappers, ~SessionStats~, ~ClientConfig.ccForwardedPortFile~, ~readForwardedPort~/~resolveListenPort~ |
+| ~app/Main.hs~ | ~--torrent-test~ now resolves the gluetun forwarded port and prints session stats each poll |
+| ~src/FMS/Core/Cli.hs~ | usage line for ~FMS_TORRENT_FORWARDED_PORT_FILE~ |
+
+No cabal changes: no new modules, no new dependencies (everything new
+comes from ~base~/~text~/~directory~, already in build-depends).
+No phase 1 code removed; no existing FFI signature changed.
+
+** New C ABI functions
+
+| Function | Semantics |
+|----------+-----------|
+| ~lt_add_torrent_file(s, path, save_path)~ | .torrent from disk; malloc'd hex hash or NULL (phase 2 checklist gap from phase 1 handoff) |
+| ~lt_set_upload_limit(s, bps)~ | bytes/sec, <= 0 = unlimited; 0/-1 |
+| ~lt_set_download_limit(s, bps)~ | bytes/sec, <= 0 = unlimited; 0/-1 |
+| ~lt_set_listen_port(s, port)~ | rebind IPv4+IPv6; port must be 1..65535; 0/-1 |
+| ~lt_get_session_stats(s, out)~ | fills ~lt_session_stats_t~; 0/-1 |
+| ~lt_torrent_set_trackers(s, hash, urls, count)~ | *additive* tracker add (existing kept, duplicates ignored); 0/1/-1 |
+| ~lt_torrent_move_storage(s, hash, new_path)~ | async move, ~always_replace_files~; 0/1/-1 |
+
+** New Haskell API (Torrent.Client)
+
+~addTorrentFile~, ~addTrackers~, ~moveStorage~, ~setUploadLimit~,
+~setDownloadLimit~, ~setListenPort~, ~getSessionStats~ (+ ~SessionStats~
+record), ~readForwardedPort~, ~resolveListenPort~. All per-torrent ops
+keep the ~Either TorrentError~ convention; C strings freed via
+~bracket~, tracker arrays marshalled with ~withMany withCString~ +
+~withArray~.
+
+* Key decisions
+
+** Session stats via stats alert, not session::status()
+
+~session_status~ / ~session::status()~ are ~TORRENT_ABI_VERSION == 1~
+only in 2.0.x (deprecated, compiled out at ABI 2 — the phase 1 build
+already established ABI >= 2). The public replacement:
+
+- ~session::post_session_stats()~ (inherited from ~session_handle~)
+- ~session_stats_alert~ — *bypasses the alert_mask filter* (header
+  comment: "not subject to the alert_mask filter"), so the phase 1
+  error-only alert mask is unchanged.
+- ~lt::find_metric_idx(name)~ (public, ~session_stats.hpp~) resolves
+  metric indices once (function-local statics). Verified metric names
+  in v2.0.15 ~src/session_stats.cpp~: ~net.recv_payload_bytes~,
+  ~net.sent_payload_bytes~, ~peer.num_peers_connected~, ~dht.dht_nodes~,
+  ~dht.dht_torrents~.
+- ~alert_cast<session_stats_alert>~ + ~counters()~ (a
+  ~span<std::int64_t const>~); counters are copied out immediately
+  because alert pointers die at the next ~pop_alerts~.
+- The wait loop polls ~pop_alerts~ every 5ms with a 2s deadline
+  (worst-case error return, never hangs). Called as a ~safe~ FFI call,
+  so the RTS keeps running other threads.
+- No rate gauges exist in the metrics, so ~download_rate~/~upload_rate~
+  are summed from per-torrent ~download_payload_rate~/
+  ~upload_payload_rate~, and ~num_torrents~ from the handle count.
+
+** lt_session_stats_t layout contract
+
+40 bytes, alignment 8, no padding (doubles first): offsets 0/8 doubles
+(~total_download~/~total_upload~, bytes as doubles like ~lt_status_t~),
+16/20/24/28/32/36 ints (~download_rate~, ~upload_rate~, ~num_peers~,
+~num_torrents~, ~dht_nodes~, ~dht_torrents~). Mirrored by
+~Storable LtSessionStats~ in FFI.hs; C++ static_asserts pin every
+offset. Read-only from Haskell (~poke~ errors), like ~LtStatus~.
+
+** Trackers are additive
+
+~torrent_handle::add_tracker(announce_entry)~ keeps existing trackers
+and ignores duplicates (documented behavior), matching the mission's
+"add announce trackers" semantics. ~announce_entry(string_view)~ is
+explicit; constructed from ~std::string~ (implicit conversion to
+~libtorrent::string_view~ = boost::string_view). Call
+~forceReannounce~ afterwards for immediate effect (phase 3 Janitor /
+Requests wiring).
+
+** VPN forwarded port at session init
+
+~ClientConfig~ gained ~ccForwardedPortFile :: Maybe FilePath~ (default
+~Nothing~, so existing callers are unaffected). ~newClient~ calls
+~resolveListenPort~: a readable, valid (1..65535) port in the file wins
+over ~ccListenPort~; missing/unreadable/invalid file falls back
+silently (~readForwardedPort~ never throws — lazy ~readFile~ forced
+inside ~try~). ~--torrent-test~ defaults the file to
+~./var/gluetun/forwarded_port~ (env ~FMS_TORRENT_FORWARDED_PORT_FILE~),
+the same path deluge-port-sync.sh watched. For runtime port changes,
+compose ~readForwardedPort~ + ~setListenPort~ (a SIGHUP handler in
+phase 3+ can do exactly that).
+
+** move_storage
+
+Default ~move_flags_t::always_replace_files~; the move runs on
+libtorrent's disk thread (async). The Haskell wrapper creates the
+target directory first. Failures surface as alerts, not return codes
+(phase 1 limitation: error alerts are drained, not inspected).
+
+* Verification (after build)
+
+#+begin_src sh
+nix build .#default
+# outside VPN: stats line should print each poll (dht nodes may be 0)
+./result/bin/fms --torrent-test 'magnet:?xt=urn:btih:<hash>&dn=<name>&tr=<tracker>'
+# in-VPN: forwarded_port file overrides the listen port
+FMS_TORRENT_FORWARDED_PORT_FILE=./var/gluetun/forwarded_port \
+  ./result/bin/fms --torrent-test '<magnet>'
+#+end_src
+
+Expected new output line every 2s:
+~[torrent-test] session: down N B  up N B  ... dht N nodes / N torrents~.
+
+* Still open (later phases)
+
+- Resume-data save/load on shutdown/startup (phase 1 handoff gap; not
+  in the phase 2 mission list — sessions still re-check existing data).
+- SIGHUP handler re-reading forwarded_port (compose the two exported
+  functions; server wiring belongs to phase 3+).
+- In-VPN verification of peer connections (open phase 1 checkbox).
+- Requests/Torrents/Janitor swap-over: phases 3-4, untouched here.

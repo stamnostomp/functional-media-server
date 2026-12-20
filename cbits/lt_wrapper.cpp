@@ -1,40 +1,53 @@
 // lt_wrapper.cpp — thin extern "C" wrapper around libtorrent-rasterbar.
 //
-// Phase 1 of docs/libtorrent-integration.org: session lifecycle, magnet
-// add, and status polling for the Haskell FFI layer. Built against the
-// pinned libtorrent 2.0 series (nixpkgs libtorrent-rasterbar-2_0_x).
-// libtorrent 2.x has no C API, hence this wrapper.
+// Phases 1-2 of docs/libtorrent-integration.org: session lifecycle,
+// magnet/.torrent add, status polling, rate limits, listen port, session
+// stats, trackers, and storage moves for the Haskell FFI layer. Built
+// against the pinned libtorrent 2.0 series (nixpkgs
+// libtorrent-rasterbar-2_0_x, v2.0.15). libtorrent 2.x has no C API,
+// hence this wrapper.
 //
 // Rules:
 //  - No C++ exception may cross the extern "C" boundary: every function
 //    catches everything and reports via lt_last_error / return codes.
 //  - Returned strings are malloc'd (free with lt_free_string).
-//  - lt_status_t layout is contractually shared with the Haskell
-//    Storable instance in FMS.Modules.Torrent.FFI; the static_asserts
-//    below fail the build if it ever drifts.
+//  - lt_status_t / lt_session_stats_t layouts are contractually shared
+//    with the Haskell Storable instances in FMS.Modules.Torrent.FFI;
+//    the static_asserts below fail the build if they ever drift.
+//  - No lt::aux::* internals (phase 1 build lesson): public API + std
+//    only. session_status/session::status() are ABI-1-only in 2.0.x, so
+//    session stats go through post_session_stats()/session_stats_alert.
 
 #include "lt_wrapper.h"
 
 #include <libtorrent/add_torrent_params.hpp>
 #include <libtorrent/alert.hpp>
+#include <libtorrent/alert_types.hpp>
+#include <libtorrent/announce_entry.hpp>
 #include <libtorrent/error_code.hpp>
 #include <libtorrent/magnet_uri.hpp>
 #include <libtorrent/session.hpp>
 #include <libtorrent/session_params.hpp>
+#include <libtorrent/session_stats.hpp>
 #include <libtorrent/settings_pack.hpp>
 #include <libtorrent/sha1_hash.hpp>
+#include <libtorrent/storage_defs.hpp>
 #include <libtorrent/torrent_flags.hpp>
 #include <libtorrent/torrent_handle.hpp>
+#include <libtorrent/torrent_info.hpp>
 #include <libtorrent/torrent_status.hpp>
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace lt = libtorrent;
@@ -57,6 +70,17 @@ static_assert(offsetof(lt_status_t, upload_rate) == 1616, "lt_status_t.upload_ra
 static_assert(offsetof(lt_status_t, num_seeds) == 1620, "lt_status_t.num_seeds offset drifted");
 static_assert(offsetof(lt_status_t, num_peers) == 1624, "lt_status_t.num_peers offset drifted");
 static_assert(offsetof(lt_status_t, eta) == 1628, "lt_status_t.eta offset drifted");
+
+// Layout contract with FMS.Modules.Torrent.FFI (Storable LtSessionStats).
+static_assert(sizeof(lt_session_stats_t) == 40, "lt_session_stats_t size drifted from Haskell Storable instance");
+static_assert(offsetof(lt_session_stats_t, total_download) == 0, "lt_session_stats_t.total_download offset drifted");
+static_assert(offsetof(lt_session_stats_t, total_upload) == 8, "lt_session_stats_t.total_upload offset drifted");
+static_assert(offsetof(lt_session_stats_t, download_rate) == 16, "lt_session_stats_t.download_rate offset drifted");
+static_assert(offsetof(lt_session_stats_t, upload_rate) == 20, "lt_session_stats_t.upload_rate offset drifted");
+static_assert(offsetof(lt_session_stats_t, num_peers) == 24, "lt_session_stats_t.num_peers offset drifted");
+static_assert(offsetof(lt_session_stats_t, num_torrents) == 28, "lt_session_stats_t.num_torrents offset drifted");
+static_assert(offsetof(lt_session_stats_t, dht_nodes) == 32, "lt_session_stats_t.dht_nodes offset drifted");
+static_assert(offsetof(lt_session_stats_t, dht_torrents) == 36, "lt_session_stats_t.dht_torrents offset drifted");
 
 struct lt_session_s {
   std::unique_ptr<lt::session> session;
@@ -212,6 +236,40 @@ char* lt_add_magnet(lt_session_t* s, char const* magnet, char const* save_path) 
     return nullptr;
   } catch (...) {
     set_error("lt_add_magnet: unknown exception");
+    return nullptr;
+  }
+}
+
+char* lt_add_torrent_file(lt_session_t* s, char const* path, char const* save_path) {
+  if (s == nullptr || path == nullptr) {
+    set_error("lt_add_torrent_file: null argument");
+    return nullptr;
+  }
+  try {
+    lt::error_code ec;
+    lt::torrent_info const ti(path, ec);
+    if (ec) {
+      set_error("lt_add_torrent_file: torrent_info: " + ec.message());
+      return nullptr;
+    }
+    lt::add_torrent_params atp;
+    atp.ti = std::make_shared<lt::torrent_info>(ti);
+    atp.save_path = (save_path != nullptr && save_path[0] != '\0')
+                        ? save_path
+                        : s->save_path;
+    lt::torrent_handle const h = s->session->add_torrent(atp, ec);
+    if (ec) {
+      set_error("lt_add_torrent_file: add_torrent: " + ec.message());
+      return nullptr;
+    }
+    char* result = dup_string(info_hash_hex(h));
+    if (result == nullptr) set_error("lt_add_torrent_file: out of memory");
+    return result;
+  } catch (std::exception const& e) {
+    set_error(std::string("lt_add_torrent_file: ") + e.what());
+    return nullptr;
+  } catch (...) {
+    set_error("lt_add_torrent_file: unknown exception");
     return nullptr;
   }
 }
@@ -373,6 +431,57 @@ int lt_force_reannounce(lt_session_t* s, char const* info_hash) {
   }
 }
 
+int lt_torrent_set_trackers(lt_session_t* s, char const* info_hash,
+                            char const* const* trackers, int count) {
+  if (s == nullptr) {
+    set_error("lt_torrent_set_trackers: null session");
+    return -1;
+  }
+  if (count < 0 || (count > 0 && trackers == nullptr)) {
+    set_error("lt_torrent_set_trackers: bad tracker array");
+    return -1;
+  }
+  try {
+    lt::torrent_handle const h = find_handle(s, info_hash);
+    if (!h.is_valid()) return 1;
+    for (int i = 0; i < count; ++i) {
+      if (trackers[i] == nullptr || trackers[i][0] == '\0') continue;
+      // add_tracker is additive: existing trackers are kept and
+      // duplicates are ignored by libtorrent.
+      h.add_tracker(lt::announce_entry(std::string(trackers[i])));
+    }
+    return 0;
+  } catch (std::exception const& e) {
+    set_error(std::string("lt_torrent_set_trackers: ") + e.what());
+    return -1;
+  } catch (...) {
+    set_error("lt_torrent_set_trackers: unknown exception");
+    return -1;
+  }
+}
+
+int lt_torrent_move_storage(lt_session_t* s, char const* info_hash,
+                            char const* new_path) {
+  if (s == nullptr || new_path == nullptr || new_path[0] == '\0') {
+    set_error("lt_torrent_move_storage: null argument");
+    return -1;
+  }
+  try {
+    lt::torrent_handle const h = find_handle(s, info_hash);
+    if (!h.is_valid()) return 1;
+    // Default move_flags_t::always_replace_files: the move proceeds
+    // asynchronously on libtorrent's disk thread.
+    h.move_storage(new_path);
+    return 0;
+  } catch (std::exception const& e) {
+    set_error(std::string("lt_torrent_move_storage: ") + e.what());
+    return -1;
+  } catch (...) {
+    set_error("lt_torrent_move_storage: unknown exception");
+    return -1;
+  }
+}
+
 int lt_set_rate_limits(lt_session_t* s, int download_bps, int upload_bps) {
   if (s == nullptr) {
     set_error("lt_set_rate_limits: null session");
@@ -411,6 +520,151 @@ int lt_set_dht(lt_session_t* s, int enable) {
     return -1;
   } catch (...) {
     set_error("lt_set_dht: unknown exception");
+    return -1;
+  }
+}
+
+int lt_set_upload_limit(lt_session_t* s, int upload_bps) {
+  if (s == nullptr) {
+    set_error("lt_set_upload_limit: null session");
+    return -1;
+  }
+  try {
+    lt::settings_pack pack;
+    // libtorrent: 0 = unlimited.
+    pack.set_int(lt::settings_pack::upload_rate_limit,
+                 upload_bps > 0 ? upload_bps : 0);
+    s->session->apply_settings(pack);
+    return 0;
+  } catch (std::exception const& e) {
+    set_error(std::string("lt_set_upload_limit: ") + e.what());
+    return -1;
+  } catch (...) {
+    set_error("lt_set_upload_limit: unknown exception");
+    return -1;
+  }
+}
+
+int lt_set_download_limit(lt_session_t* s, int download_bps) {
+  if (s == nullptr) {
+    set_error("lt_set_download_limit: null session");
+    return -1;
+  }
+  try {
+    lt::settings_pack pack;
+    // libtorrent: 0 = unlimited.
+    pack.set_int(lt::settings_pack::download_rate_limit,
+                 download_bps > 0 ? download_bps : 0);
+    s->session->apply_settings(pack);
+    return 0;
+  } catch (std::exception const& e) {
+    set_error(std::string("lt_set_download_limit: ") + e.what());
+    return -1;
+  } catch (...) {
+    set_error("lt_set_download_limit: unknown exception");
+    return -1;
+  }
+}
+
+int lt_set_listen_port(lt_session_t* s, int port) {
+  if (s == nullptr) {
+    set_error("lt_set_listen_port: null session");
+    return -1;
+  }
+  if (port <= 0 || port >= 65536) {
+    set_error("lt_set_listen_port: port out of range (1-65535): "
+              + std::to_string(port));
+    return -1;
+  }
+  try {
+    lt::settings_pack pack;
+    std::string const interfaces =
+        "0.0.0.0:" + std::to_string(port) + ",[::]:" + std::to_string(port);
+    pack.set_str(lt::settings_pack::listen_interfaces, interfaces);
+    s->session->apply_settings(pack);
+    return 0;
+  } catch (std::exception const& e) {
+    set_error(std::string("lt_set_listen_port: ") + e.what());
+    return -1;
+  } catch (...) {
+    set_error("lt_set_listen_port: unknown exception");
+    return -1;
+  }
+}
+
+int lt_get_session_stats(lt_session_t* s, lt_session_stats_t* out) {
+  if (s == nullptr || out == nullptr) {
+    set_error("lt_get_session_stats: null argument");
+    return -1;
+  }
+  try {
+    // Metric indices are constant for a given libtorrent version;
+    // resolve them once (thread-safe static init). -1 = metric absent.
+    static int const idx_recv = lt::find_metric_idx("net.recv_payload_bytes");
+    static int const idx_sent = lt::find_metric_idx("net.sent_payload_bytes");
+    static int const idx_peers = lt::find_metric_idx("peer.num_peers_connected");
+    static int const idx_dht_nodes = lt::find_metric_idx("dht.dht_nodes");
+    static int const idx_dht_torrents = lt::find_metric_idx("dht.dht_torrents");
+
+    // session_stats_alert bypasses the alert_mask filter (it is only
+    // posted in response to this call), so the error-only mask from
+    // lt_session_create needs no change.
+    s->session->post_session_stats();
+
+    // Wait for the alert, copying the counters out immediately: alert
+    // pointers are invalidated by the next pop_alerts call.
+    std::vector<std::int64_t> counters;
+    bool got = false;
+    auto const deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!got) {
+      std::vector<lt::alert*> alerts;
+      s->session->pop_alerts(&alerts);
+      for (lt::alert* a : alerts) {
+        if (lt::session_stats_alert const* sa =
+                lt::alert_cast<lt::session_stats_alert>(a)) {
+          auto const c = sa->counters();
+          counters.assign(c.begin(), c.end());
+          got = true;
+        }
+      }
+      if (got) break;
+      if (std::chrono::steady_clock::now() >= deadline) {
+        set_error("lt_get_session_stats: timed out waiting for session_stats_alert");
+        return -1;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    auto value = [&counters](int idx) -> std::int64_t {
+      if (idx < 0 || static_cast<std::size_t>(idx) >= counters.size()) return 0;
+      return counters[static_cast<std::size_t>(idx)];
+    };
+
+    std::memset(out, 0, sizeof(*out));
+    out->total_download = static_cast<double>(value(idx_recv));
+    out->total_upload = static_cast<double>(value(idx_sent));
+    out->num_peers = static_cast<int>(value(idx_peers));
+    out->dht_nodes = static_cast<int>(value(idx_dht_nodes));
+    out->dht_torrents = static_cast<int>(value(idx_dht_torrents));
+
+    // Rates and torrent count: the stats metrics have no rate gauges,
+    // so sum the per-torrent payload rates synchronously.
+    int n = 0;
+    for (lt::torrent_handle const& h : s->session->get_torrents()) {
+      if (!h.is_valid()) continue;
+      ++n;
+      lt::torrent_status const st = h.status();
+      out->download_rate += st.download_payload_rate;
+      out->upload_rate += st.upload_payload_rate;
+    }
+    out->num_torrents = n;
+    return 0;
+  } catch (std::exception const& e) {
+    set_error(std::string("lt_get_session_stats: ") + e.what());
+    return -1;
+  } catch (...) {
+    set_error("lt_get_session_stats: unknown exception");
     return -1;
   }
 }

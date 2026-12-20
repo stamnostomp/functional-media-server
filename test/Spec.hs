@@ -27,7 +27,6 @@ import Data.SafeCopy (safeGet, safePut)
 import Data.Serialize (runGet, runPut)
 import Data.Word (Word8)
 import qualified Data.Text as T
-import qualified Data.Text.Encoding as TE
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..), addUTCTime, getCurrentTime)
 import Data.Time.LocalTime (TimeOfDay (..), timeOfDayToTime)
@@ -40,6 +39,7 @@ import System.Directory
   , removeFile
   , setModificationTime
   )
+import System.Environment (setEnv, unsetEnv)
 import System.Posix.Files (createSymbolicLink)
 import System.Process (createProcess, proc, terminateProcess, waitForProcess)
 import System.Exit (ExitCode(..), exitFailure)
@@ -115,14 +115,14 @@ import FMS.Modules.UserData.Monad (markPlayed, setFavorite, setPosition)
 import FMS.Modules.UserData.Persistence (loadUserData, saveUserData)
 import FMS.Modules.UserData.Routes (parseIdsBody)
 import FMS.Modules.AnnounceTrackers (parseTrackerList)
-import FMS.Modules.Requests.Push (autoApproveSize, base64Encode, btihFromMagnet, delugeAddFileBody, delugeAddMagnetBody, delugeConnectedBody, delugeConnectBody, delugeForceReannounceBody, delugeGetHostsBody, delugeLoginBody, delugeLoginTest, delugeSetConfigBody, delugeSetTrackersBody, delugeTorrentStatuses, delugeTorrentsStatusBody, getFirstHostId, importComplete, matchTorrentName, matchTorrentProgress, matchesDownload, matchesDownloadAny, matchesRequestDownload, matchesTorrentTitle, parseProxiedPath, parseTorrentStatuses, parseTorrentStatusesRich, pushRequest, rpcVoidOk, slugify)
+import FMS.Modules.Requests.Push (autoApproveSize, base64Encode, btihFromMagnet, importComplete, matchTorrentName, matchTorrentProgress, matchesDownload, matchesDownloadAny, matchesRequestDownload, matchesTorrentTitle, parseProxiedPath, slugify)
 import FMS.Modules.Requests.Janitor (StallAction(..), cooldownElapsed, stallAction)
 import FMS.Modules.Requests.Monad (MonadRequests (..), loadRequestSettingsIntoState, loadRequestsIntoState)
 import Data.Aeson.Types (parseEither)
 import FMS.Modules.Requests.Persistence (requestFromPersist, requestToPersist)
 import FMS.Modules.Requests.Routes (CreateRequest (..), attachLiveProgress, fetchTorrentStatuses, markImported, requestsRoutes)
 import FMS.Modules.Torrents (torrentsModule)
-import FMS.Modules.Torrents.Client (libtorrentVersionBody, parseTorrents, pauseTorrentBody, reannounceTorrentBody, removeTorrentBody, resumeTorrentBody, torrentsStatusBody, torrentsStatusKeys)
+import FMS.Modules.Torrents.Client (torrentsStatusKeys)
 import FMS.Modules.Torrents.Routes (requestsToFailOnRemove, torrentsRoutes)
 import FMS.Modules.Torrents.Types (ConnectionStatus (..), Torrent (..))
 import FMS.Modules.Requests.Types (Request (..), RequestSettings (..), RequestStatus (..), SettingsPatch (..), duplicateOf, effectiveAutoApproveGb, emptySettingsPatch, isActiveStatus, mergeSettings, normalizeTitle, settingsFromConfig, settingsPublicJson)
@@ -327,184 +327,6 @@ waitForFile f n = do
   e <- doesFileExist f
   if e then pure True else if n <= (0 :: Int) then pure False else threadDelay 250000 >> waitForFile f (n - 1)
 
--- | m29: stateful mock deluge-web (python3) that answers "Unknown method" to
--- core.* until web.connect was called with the right host id. Skipped when
--- python3 is not in PATH (e.g. the nix build sandbox).
-m29MockTests :: IO ()
-m29MockTests = do
-  -- m29 stateful mock: core.* answers "Unknown method" until web.connect
-  let m29dir = "/tmp/fms-m29-mock"
-      mockPy = m29dir </> "mock.py"
-      logA = m29dir </> "calls-a.log"
-      logB = m29dir </> "calls-b.log"
-      mockDelugeSrc = unlines
-        [ "import json, sys"
-        , "from http.server import BaseHTTPRequestHandler, HTTPServer"
-        , "port = int(sys.argv[1]); log = sys.argv[2]; mode = sys.argv[3] if len(sys.argv) > 3 else ''"
-        , "state = {'connected': False}"
-        , "class H(BaseHTTPRequestHandler):"
-        , "    def log_message(self, *a): pass"
-        , "    def do_POST(self):"
-        , "        n = int(self.headers.get('Content-Length', 0))"
-        , "        req = json.loads(self.rfile.read(n))"
-        , "        m = req.get('method', '')"
-        , "        with open(log, 'a') as f:"
-        , "            f.write(json.dumps({'method': m, 'params': req.get('params')}) + chr(10))"
-        , "        res = None; err = None; cookie = False"
-        , "        if m == 'auth.login':"
-        , "            if req.get('params', [''])[0] == 'deluge':"
-        , "                res = 'sess123'; cookie = True"
-        , "            else:"
-        , "                res = False; err = 'bad password'"
-        , "        elif m == 'web.get_hosts':"
-        , "            res = [] if mode == 'nohosts' else [['host-1', '127.0.0.1', 58846, 'localclient', '']]"
-        , "        elif m == 'web.connect':"
-        , "            if mode != 'noconnect' and req.get('params', [''])[0] == 'host-1':"
-        , "                state['connected'] = True; res = True"
-        , "            else:"
-        , "                res = False"
-        , "        elif m == 'web.connected':"
-        , "            res = state['connected']"
-        , "        elif m.startswith('core.'):"
-        , "            if state['connected']:"
-        , "                res = 'torrent-id-1'"
-        , "            else:"
-        , "                res = None; err = 'Unknown method'"
-        , "        payload = json.dumps({'result': res, 'error': err, 'id': req.get('id')}).encode()"
-        , "        self.send_response(200)"
-        , "        self.send_header('Content-Type', 'application/json')"
-        , "        if cookie:"
-        , "            self.send_header('Set-Cookie', 'deluge_web_session=sess123; Path=/')"
-        , "        self.send_header('Content-Length', str(len(payload)))"
-        , "        self.end_headers()"
-        , "        self.wfile.write(payload)"
-        , "srv = HTTPServer(('127.0.0.1', port), H)"
-        , "open(log + '.ready', 'w').write('ok')"
-        , "srv.serve_forever()" ]
-      waitReady f n = do
-        e <- doesFileExist f
-        if e then pure True else if n <= (0 :: Int) then pure False else threadDelay 250000 >> waitReady f (n - 1)
-      withMock port logPath mode act = bracket
-        (createProcess (proc "python3" [mockPy, show port, logPath, mode]))
-        (\(_, _, _, ph) -> terminateProcess ph >> waitForProcess ph)
-        (\_ -> do
-          re <- doesFileExist (logPath ++ ".ready"); when re (removeFile (logPath ++ ".ready"))
-          logExists <- doesFileExist logPath; when logExists (removeFile logPath)
-          waitReady (logPath ++ ".ready") 40 >>= \ok -> if ok then act else pure Nothing)
-      m29ok = either (const False) (const True) :: Either String () -> Bool
-      logMethod l = case Aeson.decode (LBS.fromStrict (BSC.pack l)) :: Maybe Aeson.Value of
-        Just (Aeson.Object o) -> case KeyMap.lookup (Key.fromText "method") o of
-          Just (Aeson.String m) -> T.unpack m
-          _ -> "?"
-        _ -> "?"
-  resetDir m29dir
-  createDirectoryIfMissing True m29dir
-  writeFile mockPy mockDelugeSrc
-  mPush <- withMock (8912 :: Int) logA "" $ do
-    res <- pushRequest "http://127.0.0.1:8912/json" "deluge" (m29dir </> "dl") (Just "magnet:?xt=urn:btih:m29") Nothing "Test Movie" [] (\_ -> pure (Left "no proxy"))
-    pure (Just (m29ok res))
-  logATxt <- do e <- doesFileExist logA; if e then readFile logA else pure ""
-  let logAMethods = map logMethod (lines logATxt)
-  check "m29 push: mock saw auth.login -> web.get_hosts -> web.connect -> web.connected -> core.add_torrent_magnet in order (m80: core.set_config after connect; m112: web.connected verified)"
-    logAMethods ["auth.login", "web.get_hosts", "web.connect", "web.connected", "core.set_config", "core.add_torrent_magnet"]
-  check "m29 pushRequest succeeds against the connect-requiring mock" [mPush] [Just True]
-  check "m29 add_torrent_magnet carried download_location" [ (m29dir </> "dl") `isInfixOf` logATxt ] [True]
-  fbA <- doesFileExist (m29dir </> "dl" </> "test-movie.magnet")
-  check "m29 no fallback .magnet written when the push succeeded" [fbA] [False]
-  mTestOk <- withMock (8912 :: Int) logA "" $ do
-    res <- delugeLoginTest "http://127.0.0.1:8912/json" "deluge"
-    pure (Just (m29ok res))
-  check "m29 delugeLoginTest ok when login+connect succeed" [mTestOk] [Just True]
-  mTestBadPw <- withMock (8912 :: Int) logA "" $ do
-    res <- delugeLoginTest "http://127.0.0.1:8912/json" "wrong"
-    pure (Just (m29ok res))
-  check "m29 delugeLoginTest not-ok on bad password" [mTestBadPw] [Just False]
-  mTestNoConn <- withMock (8913 :: Int) logB "noconnect" $ do
-    res <- delugeLoginTest "http://127.0.0.1:8913/json" "deluge"
-    pure (Just (m29ok res))
-  check "m29 delugeLoginTest not-ok when web.connect fails (web.connected false)" [mTestNoConn] [Just False]
-  mPushFb <- withMock (8913 :: Int) logB "noconnect" $ do
-    res <- pushRequest "http://127.0.0.1:8913/json" "deluge" (m29dir </> "dl-b") (Just "magnet:?xt=urn:btih:m29b") Nothing "Other Movie" [] (\_ -> pure (Left "no proxy"))
-    pure (Just res)
-  fbB <- doesFileExist (m29dir </> "dl-b" </> "other-movie.magnet")
-  -- m111: the fallback now returns Left (no fake success) but still writes
-  -- the .magnet file for manual pickup
-  check "m111 push fallback returns Left (not fake success) when daemon never connects"
-    [fmap (either (const False) (const True)) mPushFb, Just fbB] [Just False, Just True]
-  check "m111 push fallback error message mentions manual pickup"
-    [fmap (either (\e -> "manual pickup" `isInfixOf` e) (const False)) mPushFb] [Just True]
-
-
--- | m37: mock deluge that requires login -> get_hosts -> connect before
--- core.get_torrents_status and returns two torrents with progress values.
-m37MockTests :: IO ()
-m37MockTests = do
-  let m37dir = "/tmp/fms-m37-mock"
-      mockPy = m37dir </> "mock.py"
-      logC = m37dir </> "calls-c.log"
-      mockSrc = unlines
-        [ "import json, sys"
-        , "from http.server import BaseHTTPRequestHandler, HTTPServer"
-        , "port = int(sys.argv[1]); log = sys.argv[2]"
-        , "state = {'connected': False}"
-        , "class H(BaseHTTPRequestHandler):"
-        , "    def log_message(self, *a): pass"
-        , "    def do_POST(self):"
-        , "        n = int(self.headers.get('Content-Length', 0))"
-        , "        req = json.loads(self.rfile.read(n))"
-        , "        m = req.get('method', '')"
-        , "        with open(log, 'a') as f:"
-        , "            f.write(m + chr(10))"
-        , "        res = None; err = None; cookie = False"
-        , "        if m == 'auth.login':"
-        , "            if req.get('params', [''])[0] == 'deluge':"
-        , "                res = 'sess123'; cookie = True"
-        , "            else:"
-        , "                res = False"
-        , "        elif m == 'web.get_hosts':"
-        , "            res = [['host-1', '127.0.0.1', 58846, 'localclient', '']]"
-        , "        elif m == 'web.connect':"
-        , "            state['connected'] = True; res = True"
-        , "        elif m == 'web.connected':"
-        , "            res = state['connected']"
-        , "        elif m == 'core.get_torrents_status':"
-        , "            if state['connected']:"
-        , "                res = {'t1': {'name': 'Shrek.2001.1080p.BluRay.x265-LAMA', 'state': 'Downloading', 'progress': 42.5, 'download_payload_rate': 1024}, 't2': {'name': 'Other Movie 2020', 'state': 'Seeding', 'progress': 100.0, 'download_payload_rate': 0}}"
-        , "            else:"
-        , "                res = None; err = 'Unknown method'"
-        , "        payload = json.dumps({'result': res, 'error': err, 'id': req.get('id')}).encode()"
-        , "        self.send_response(200)"
-        , "        self.send_header('Content-Type', 'application/json')"
-        , "        if cookie:"
-        , "            self.send_header('Set-Cookie', 'deluge_web_session=sess123; Path=/')"
-        , "        self.send_header('Content-Length', str(len(payload)))"
-        , "        self.end_headers()"
-        , "        self.wfile.write(payload)"
-        , "srv = HTTPServer(('127.0.0.1', port), H)"
-        , "open(log + '.ready', 'w').write('ok')"
-        , "srv.serve_forever()" ]
-  resetDir m37dir
-  createDirectoryIfMissing True m37dir
-  writeFile mockPy mockSrc
-  bracket
-    (createProcess (proc "python3" [mockPy, "8914", logC]))
-    (\(_, _, _, ph) -> terminateProcess ph >> waitForProcess ph)
-    (\_ -> do
-      rok <- waitForFile (logC ++ ".ready") 40
-      if not rok
-        then putStrLn "PASS: m37 mock-deluge IO tests skipped (mock did not start)"
-        else do
-          res <- delugeTorrentStatuses "http://127.0.0.1:8914/json" "deluge"
-          check "m37 delugeTorrentStatuses: two torrents with progress parsed (sorted)"
-            (fmap sort res)
-            (Right (sort [ ("Shrek.2001.1080p.BluRay.x265-LAMA", "Downloading", 42.5, 1024.0)
-                         , ("Other Movie 2020", "Seeding", 100.0, 0.0) ]))
-          logTxt <- readFile logC
-          check "m37 delugeTorrentStatuses: mock saw login -> get_hosts -> connect -> web.connected -> get_torrents_status in order (m80: core.set_config after connect; m112: web.connected verified)"
-            (lines logTxt) ["auth.login", "web.get_hosts", "web.connect", "web.connected", "core.set_config", "core.get_torrents_status"]
-          resBad <- delugeTorrentStatuses "http://127.0.0.1:8914/json" "wrong"
-          check "m37 delugeTorrentStatuses: bad password -> Left"
-            (either (const True) (const False) resBad) True)
 
 main :: IO ()
 main = do
@@ -4540,59 +4362,14 @@ main = do
     , base64Encode (BSC.pack "foob"), base64Encode (BSC.pack "fooba"), base64Encode (BSC.pack "foobar")
     , base64Encode BS.empty ]
     [ "Zg==", "Zm8=", "Zm9v", "Zm9vYg==", "Zm9vYmE=", "Zm9vYmFy", "" ]
-  let dlb = delugeLoginBody "pw" 1
-      dmb = delugeAddMagnetBody "magnet:?x" "/dl" ["udp://t1:1337/announce"] 2
-      dfb = delugeAddFileBody "n.torrent" "QUJD" "/dl" ["udp://t1:1337/announce"] 2
-      methodOf v = case v of
-        Aeson.Object o -> KeyMap.lookup (Key.fromText "method") o
-        _ -> Nothing
-      paramsOf v = case v of
-        Aeson.Object o -> KeyMap.lookup (Key.fromText "params") o
-        _ -> Nothing
-  check "deluge RPC bodies: methods"
-    [ methodOf dlb, methodOf dmb, methodOf dfb ]
-    [ Just (Aeson.String "auth.login"), Just (Aeson.String "core.add_torrent_magnet")
-    , Just (Aeson.String "core.add_torrent_file") ]
-  check "deluge RPC bodies: params encoded"
-    [ LBSC.unpack (Aeson.encode (paramsOf dlb)), LBSC.unpack (Aeson.encode (paramsOf dmb))
-    , LBSC.unpack (Aeson.encode (paramsOf dfb)) ]
-    [ "[\"pw\"]"
-    , "[\"magnet:?x\",{\"add_trackers\":[\"udp://t1:1337/announce\"],\"download_location\":\"/dl\"}]"
-    , "[\"n.torrent\",\"QUJD\",{\"add_trackers\":[\"udp://t1:1337/announce\"],\"download_location\":\"/dl\"}]" ]
-  check "m79: set_torrent_trackers body carries [{\"url\":..,\"tier\":0}] entries"
-    (LBSC.unpack (Aeson.encode (delugeSetTrackersBody "abc123" ["udp://t1:1337/announce", "udp://t2:80/announce"] 5)))
-    ("{\"id\":5,\"method\":\"core.set_torrent_trackers\",\"params\":[\"abc123\",[{\"tier\":0,\"url\":\"udp://t1:1337/announce\"},{\"tier\":0,\"url\":\"udp://t2:80/announce\"}]]}")
-  check "m62: add bodies omit add_trackers when the list is empty"
-    [ LBSC.unpack (Aeson.encode (paramsOf (delugeAddMagnetBody "magnet:?x" "/dl" [] 2)))
-    , LBSC.unpack (Aeson.encode (paramsOf (delugeAddFileBody "n" "QQ==" "/dl" [] 2))) ]
-    [ "[\"magnet:?x\",{\"download_location\":\"/dl\"}]"
-    , "[\"n\",\"QQ==\",{\"download_location\":\"/dl\"}]" ]
   check "m62: parseTrackerList drops blanks/comments, keeps schemes, dedupes"
     (parseTrackerList "udp://a:1/announce\n\n# comment\nhttp://b/announce\nudp://a:1/announce\nnot a url\n")
     ["udp://a:1/announce", "http://b/announce"]
-  check "deluge RPC bodies: id"
-    [ case dlb of Aeson.Object o -> KeyMap.lookup (Key.fromText "id") o; _ -> Nothing ]
-    [ Just (Aeson.Number 1) ]
-  -- milestone 29: deluge-web requires web.connect after auth.login
-  check "deluge m29 bodies: web.get_hosts / web.connect / web.connected methods"
-    [ methodOf (delugeGetHostsBody 2), methodOf (delugeConnectBody "host-1" 3), methodOf (delugeConnectedBody 4) ]
-    [ Just (Aeson.String "web.get_hosts"), Just (Aeson.String "web.connect"), Just (Aeson.String "web.connected") ]
-  check "deluge m29 connect body params carry the host id"
-    [ LBSC.unpack (Aeson.encode (paramsOf (delugeConnectBody "host-1" 3))) ]
-    [ "[\"host-1\"]" ]
-  check "getFirstHostId: first host id wins, empty/null/garbage -> Nothing"
-    [ getFirstHostId (LBSC.pack "{\"result\":[[\"host-1\",\"127.0.0.1\",58846,\"u\",\"p\"],[\"host-2\",\"x\",1,\"u\",\"p\"]]}")
-    , getFirstHostId (LBSC.pack "{\"result\":[]}")
-    , getFirstHostId (LBSC.pack "{\"result\":null}")
-    , getFirstHostId (LBSC.pack "not json") ]
-    [ Just "host-1", Nothing, Nothing, Nothing ]
   mPy <- findExecutable "python3"
-  case mPy of
-    Just _  -> m29MockTests >> m37MockTests
-    Nothing -> putStrLn "PASS: m29/m37 mock-deluge IO tests skipped (python3 not in PATH)"
   -- milestone 27: runtime download-client settings + DownloadDir stamp
-  let rs0 = RequestSettings { rsDelugeUrl = "http://127.0.0.1:8112/json"
-                            , rsDelugePassword = "deluge", rsDownloadDir = "/dl"
+  -- (phase 3: no Deluge url/password fields -- the torrent client is
+  -- in-process, so there is nothing to connect to)
+  let rs0 = RequestSettings { rsDownloadDir = "/dl"
                             , rsAutoApproveGb = Just 5 }
       cfg27 = Config
         { configLibraryPath = "/lib", configPort = 8080, configStateDir = "/st"
@@ -4618,8 +4395,7 @@ main = do
         , configIndexerName = Nothing
         }
       seeded = settingsFromConfig cfg27
-      patch1 = SettingsPatch { spDelugeUrl = Just "http://saved:8112/json"
-                             , spDelugePassword = Nothing, spDownloadDir = Just "/saved-dl"
+      patch1 = SettingsPatch { spDownloadDir = Just "/saved-dl"
                              , spAutoApproveGb = Just (Just 2.5) }
       mergedS = mergeSettings rs0 patch1
       patchClear = emptySettingsPatch { spAutoApproveGb = Just Nothing }
@@ -4628,14 +4404,17 @@ main = do
   check "RequestSettings JSON roundtrip (lowercase persisted keys)"
     [ Aeson.decode (Aeson.encode rs0) == Just rs0 ]
     [True]
+  check "RequestSettings FromJSON: legacy deluge keys ignored (phase 3 migration)"
+    (Aeson.decode (LBSC.pack "{\"delugeUrl\":\"http://old/\",\"delugePassword\":\"pw\",\"downloadDir\":\"/dl\",\"autoApproveGb\":5}"))
+    (Just rs0)
   check "settingsFromConfig: seeds from env-derived config"
-    [ rsDelugeUrl seeded, rsDelugePassword seeded, rsDownloadDir seeded ]
-    [ "http://env:8112/json", "envpw", "/env-dl" ]
+    [ rsDownloadDir seeded ]
+    [ "/env-dl" ]
   check "settingsFromConfig: seeds auto-approve GB from env config"
     [ rsAutoApproveGb seeded ] [ Just 7 ]
-  check "mergeSettings: partial update keeps untouched password, sets others"
-    [ rsDelugeUrl mergedS, rsDelugePassword mergedS, rsDownloadDir mergedS ]
-    [ "http://saved:8112/json", "deluge", "/saved-dl" ]
+  check "mergeSettings: partial update sets DownloadDir"
+    [ rsDownloadDir mergedS ]
+    [ "/saved-dl" ]
   check "mergeSettings: AutoApproveGb override applied"
     [ rsAutoApproveGb mergedS ] [ Just 2.5 ]
   check "mergeSettings: empty patch is identity"
@@ -4645,21 +4424,18 @@ main = do
   check "effectiveAutoApproveGb: saved override wins, else env config"
     [ effectiveAutoApproveGb cfg27 rs0, effectiveAutoApproveGb cfg27 rs0 { rsAutoApproveGb = Nothing } ]
     [ 5, 7 ]
-  check "settingsPublicJson: password ALWAYS redacted to Null, even for admins (m91)"
-    [ fieldOf "DelugePassword" (settingsPublicJson True rs0)
-    , fieldOf "DelugePassword" (settingsPublicJson False rs0)
-    , fieldOf "DelugeUrl" (settingsPublicJson False rs0)
-    , fieldOf "AutoApproveGb" (settingsPublicJson False rs0) ]
-    [ Just Aeson.Null, Just Aeson.Null
-    , Just (Aeson.String "http://127.0.0.1:8112/json"), Just (Aeson.Number 5) ]
-  check "mergeSettings: empty-string password patch keeps the stored password (m91)"
-    [ rsDelugePassword (mergeSettings rs0 emptySettingsPatch { spDelugePassword = Just "  " }) ]
-    [ "deluge" ]
-  check "SettingsPatch FromJSON: PascalCase + camelCase keys, subset only"
+  check "settingsPublicJson: DownloadDir + AutoApproveGb, no Deluge fields (phase 3)"
+    [ fieldOf "DownloadDir" (settingsPublicJson False rs0)
+    , fieldOf "AutoApproveGb" (settingsPublicJson False rs0)
+    , fieldOf "DelugeUrl" (settingsPublicJson True rs0)
+    , fieldOf "DelugePassword" (settingsPublicJson True rs0) ]
+    [ Just (Aeson.String "/dl"), Just (Aeson.Number 5)
+    , Nothing, Nothing ]
+  check "SettingsPatch FromJSON: camelCase subset; legacy Deluge keys ignored (phase 3)"
     (case Aeson.decode (LBSC.pack "{\"DelugeUrl\":\"http://a/\",\"downloadDir\":\"/x\"}") of
-        Just p  -> [spDelugeUrl p, spDownloadDir p, spDelugePassword p]
-        Nothing -> [Nothing, Nothing, Nothing])
-    [Just "http://a/", Just "/x", Nothing]
+        Just p  -> spDownloadDir p
+        Nothing -> Nothing)
+    (Just "/x")
   check "SettingsPatch FromJSON: autoApproveGb null clears, number sets (PascalCase)"
     [ case Aeson.decode (LBSC.pack "{\"autoApproveGb\":null}") of
         Just p  -> spAutoApproveGb p
@@ -4682,19 +4458,10 @@ main = do
     , fmap (routePattern . fst) (firstMatch requestsRoutes "GET" ["Requests", "abc123"]) ]
     [ Just [Lit "Requests", Lit "Settings"], Just [Lit "Requests", Lit "Settings"]
     , Just [Lit "Requests", Lit "Settings", Lit "Test"], Just [Lit "Requests", Capture "id"] ]
-  -- Torrents module (backend-owned Deluge API, /Torrents): pure client +
-  -- route-ordering unit tests, then in-process handler tests with no
-  -- deluge running (graceful error paths).
-  let torrSample = LBSC.pack (unwords
-        [ "{\"aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111\":"
-        , "{\"name\":\"Full Torrent\",\"state\":\"Seeding\",\"progress\":100.0,"
-        , "\"download_payload_rate\":0,\"upload_payload_rate\":2048,"
-        , "\"num_seeds\":7,\"num_peers\":3,\"total_seeds\":2789,\"total_peers\":542,\"total_size\":1073741824,"
-        , "\"total_downloaded\":1073741824,\"eta\":0,\"ratio\":1.5,\"save_path\":\"/dl\","
-        , "\"distributed_copies\":2789.0,\"total_done\":536870912.0},"
-        , "\"bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222\":{\"name\":\"Sparse\"}}"
-        ])
-      tFull = Torrent
+  -- Torrents module (native libtorrent API, /Torrents): route-ordering
+  -- and API-shape unit tests. The Deluge JSON-RPC client tests were
+  -- removed in phase 4 (native FFI client replaces Deluge).
+  let tFull = Torrent
         { torrentId = "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111"
         , torrentName = "Full Torrent", torrentState = "Seeding"
         , torrentProgress = 100, torrentDownloadRate = 0, torrentUploadRate = 2048
@@ -4703,29 +4470,6 @@ main = do
         , torrentDownloaded = 1073741824, torrentEta = 0, torrentRatio = 1.5
         , torrentSavePath = "/dl"
         , torrentCopies = 2789.0, torrentDone = 536870912.0 }
-      tSparse = Torrent
-        { torrentId = "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222"
-        , torrentName = "Sparse", torrentState = ""
-        , torrentProgress = 0, torrentDownloadRate = 0, torrentUploadRate = 0
-        , torrentSeeds = 0, torrentPeers = 0, torrentTotalSeeds = 0, torrentTotalPeers = 0
-        , torrentTotalSize = 0
-        , torrentDownloaded = 0, torrentEta = 0, torrentRatio = 0
-        , torrentSavePath = ""
-        , torrentCopies = 0, torrentDone = 0 }
-      parsedT = case Aeson.decode torrSample of
-        Just v  -> sortOn torrentId (parseTorrents v)
-        Nothing -> []
-  check "parseTorrents: result object -> Torrents; missing keys default to 0/\"\""
-    parsedT (sortOn torrentId [tFull, tSparse])
-  check "parseTorrents: non-object result -> []"
-    (parseTorrents (Aeson.String "nope")) []
-  let encKeys = BSC.unpack (LBS.toStrict (Aeson.encode (torrentsStatusBody 4)))
-      pinnedParams = "\"params\":[{},[\"name\",\"state\",\"progress\",\"download_payload_rate\",\"upload_payload_rate\",\"num_seeds\",\"num_peers\",\"total_seeds\",\"total_peers\",\"total_size\",\"total_downloaded\",\"eta\",\"save_path\",\"ratio\",\"distributed_copies\",\"total_done\"]]"
-  check "torrentsStatusBody: core.get_torrents_status with exactly the pinned keys + id"
-    [ "\"method\":\"core.get_torrents_status\"" `isInfixOf` encKeys
-    , pinnedParams `isInfixOf` encKeys
-    , "\"id\":4" `isInfixOf` encKeys ]
-    [ True, True, True ]
   check "torrentsStatusKeys: the pinned key list"
     torrentsStatusKeys
     [ "name", "state", "progress", "download_payload_rate", "upload_payload_rate"
@@ -4741,30 +4485,6 @@ main = do
       , "Downloaded" .= torrentDownloaded tFull, "Eta" .= torrentEta tFull
       , "Ratio" .= torrentRatio tFull, "SavePath" .= torrentSavePath tFull
       , "DistributedCopies" .= torrentCopies tFull, "TotalDone" .= torrentDone tFull]))
-  let encOf v = BSC.unpack (LBS.toStrict (Aeson.encode v))
-      methodIs m v = ("\"method\":\"" ++ m ++ "\"") `isInfixOf` encOf v
-  check "pause/resume/reannounce/remove/version bodies: methods + params"
-    [ methodIs "core.pause_torrent" (pauseTorrentBody "h1" 4)
-    , "\"params\":[[\"h1\"]]" `isInfixOf` encOf (pauseTorrentBody "h1" 4)
-    , methodIs "core.resume_torrent" (resumeTorrentBody "h1" 4)
-    , "\"params\":[[\"h1\"]]" `isInfixOf` encOf (resumeTorrentBody "h1" 4)
-    , methodIs "core.force_reannounce" (reannounceTorrentBody "h1" 4)
-    , methodIs "core.remove_torrent" (removeTorrentBody "h1" True 4)
-    , "\"params\":[\"h1\",true]" `isInfixOf` encOf (removeTorrentBody "h1" True 4)
-    , "\"params\":[\"h1\",false]" `isInfixOf` encOf (removeTorrentBody "h1" False 4)
-    , methodIs "core.get_libtorrent_version" (libtorrentVersionBody 5) ]
-    (replicate 9 True)
-  -- void ops (pause/resume/reannounce/remove) return null on success, so
-  -- rpcVoidOk must accept a present-but-null result and reject errors
-  check "rpcVoidOk: null result + null error is success (void core.* ops)"
-    (rpcVoidOk (LBS.fromStrict (BSC.pack "{\"result\":null,\"error\":null,\"id\":4}")))
-    (Right ())
-  check "rpcVoidOk: non-null error is a failure"
-    (rpcVoidOk (LBS.fromStrict (BSC.pack "{\"result\":null,\"error\":\"boom\",\"id\":4}")))
-    (Left "boom")
-  check "rpcVoidOk: missing result key is a failure"
-    (rpcVoidOk (LBS.fromStrict (BSC.pack "{\"error\":null,\"id\":4}")))
-    (Left "deluge rpc returned no result")
   check "torrentsRoutes: literal Status route beats the :id capture (first-match-wins)"
     [ fmap (routePattern . fst) (firstMatch torrentsRoutes "GET" ["Torrents", "Status"])
     , fmap (routePattern . fst) (firstMatch torrentsRoutes "GET" ["Torrents", "abc123"])
@@ -5210,21 +4930,6 @@ main = do
     (btihFromMagnet "magnet:?dn=x") Nothing
   check "m82 btihFromMagnet: non-hex -> Nothing"
     (btihFromMagnet "magnet:?xt=urn:btih:ZZZZnothexzzzz") Nothing
-  check "m82 parseTorrentStatusesRich: name/state/progress/rate/seeds/peers/copies/total_done"
-    (parseTorrentStatusesRich (case Aeson.decode (LBSC.pack "{\"abc\":{\"name\":\"Shrek\",\"state\":\"Downloading\",\"progress\":42.5,\"download_payload_rate\":1024,\"num_seeds\":3,\"num_peers\":7,\"distributed_copies\":2789.0,\"total_done\":536870912.0}}") of Just v -> v; Nothing -> Aeson.Null))
-    [("Shrek", "Downloading", 42.5, 1024.0, 3, 7, 2789.0, 536870912.0)]
-  check "m82 parseTorrentStatusesRich: missing keys skipped, defaults 0"
-    (parseTorrentStatusesRich (case Aeson.decode (LBSC.pack "{\"abc\":{\"name\":\"X\",\"state\":\"Seeding\",\"progress\":100}}") of Just v -> v; Nothing -> Aeson.Null))
-    [("X", "Seeding", 100.0, 0.0, 0, 0, 0.0, 0.0)]
-  -- milestone 110: one-shot announce loss (TorrentDay) -> force_reannounce the existing torrent
-  check "m110 delugeForceReannounceBody: method/params/id encoded (params is nested [[hash]])"
-    (LBSC.unpack (Aeson.encode (delugeForceReannounceBody 8 "abc123def456")))
-    "{\"id\":8,\"method\":\"core.force_reannounce\",\"params\":[[\"abc123def456\"]]}"
-  check "m110 delugeForceReannounceBody: id is the one given, hash stays a string in the inner list"
-    (let b = delugeForceReannounceBody 42 "ff00"
-         field k = case b of Aeson.Object o -> KeyMap.lookup (Key.fromText k) o; _ -> Nothing
-     in [ LBSC.unpack (Aeson.encode (field "id")), LBSC.unpack (Aeson.encode (field "params")) ])
-    [ "42", "[[\"ff00\"]]" ]
   check "m110 stallAction: present+stalled -> ForceReannounce, absent+stalled -> Readd, healthy -> Nothing"
     [ stallAction True True, stallAction False True, stallAction True False, stallAction False False ]
     [ Just ForceReannounce, Just Readd, Nothing, Nothing ]
@@ -5241,22 +4946,6 @@ main = do
     Just _  -> m83MockTests
     Nothing -> putStrLn "PASS: m83 mock-tmdb IO tests skipped (python3 not in PATH)"
 
-  check "m104 delugeSetConfigBody: core.set_config with TCP+uTP (prefer_tcp, half-open 20) + unlimited queue"
-    (let enc = TE.decodeUtf8 (LBS.toStrict (Aeson.encode (delugeSetConfigBody 5)))
-     in ( T.isInfixOf "\"method\":\"core.set_config\"" enc
-        , T.isInfixOf "\"enable_outgoing_utp\":true" enc
-        , T.isInfixOf "\"enable_incoming_utp\":true" enc
-        , T.isInfixOf "\"enable_outgoing_tcp\":true" enc
-        , T.isInfixOf "\"enable_incoming_tcp\":true" enc
-        , T.isInfixOf "\"mixed_mode_algorithm\":0" enc
-        , T.isInfixOf "\"max_half_open_connections\":20" enc
-        , T.isInfixOf "\"max_active_downloading\":-1" enc
-        , T.isInfixOf "\"max_active_seeding\":-1" enc
-        , T.isInfixOf "\"max_active_limit\":-1" enc
-        , T.isInfixOf "\"max_downloads_global\":-1" enc
-        , T.isInfixOf "\"dont_count_slow_torrents\":false" enc
-        , T.isInfixOf "\"id\":5" enc ))
-    (True, True, True, True, True, True, True, True, True, True, True, True, True)
   -- m50: attachLiveProgress fills ANY matching request (not only Downloading)
   check "m50 attachLiveProgress: Imported request with matching Seeding torrent gets Progress 100/Seeding + Seeds/Peers"
     (map (\rq -> (reqStatus rq, reqProgress rq, reqTorrentState rq, reqSeeds rq, reqPeers rq))
@@ -5274,16 +4963,6 @@ main = do
     (map (\rq -> (reqProgress rq, reqTorrentState rq, reqSeeds rq, reqPeers rq))
       (attachLiveProgress [] [mkReq "Shrek 2001" Downloading]))
     [(Nothing, Nothing, Nothing, Nothing)]
-  check "m37 parseTorrentStatuses: result object -> tuples (sorted; KeyMap order is arbitrary)"
-    (fmap (sort . parseTorrentStatuses) (Aeson.decode' (LBSC.pack "{\"t1\":{\"name\":\"A Movie\",\"state\":\"Downloading\",\"progress\":42.5,\"download_payload_rate\":1024},\"t2\":{\"name\":\"B\",\"state\":\"Seeding\",\"progress\":100}}")))
-    (Just [("A Movie", "Downloading", 42.5, 1024.0), ("B", "Seeding", 100.0, 0.0)])
-  check "m37 delugeTorrentsStatusBody: method + keys + id in encoded JSON"
-    (let enc = BSC.unpack (LBS.toStrict (Aeson.encode (delugeTorrentsStatusBody 4)))
-     in [ "core.get_torrents_status" `isInfixOf` enc
-        , "\"progress\"" `isInfixOf` enc
-        , "\"download_payload_rate\"" `isInfixOf` enc
-        , "\"id\":4" `isInfixOf` enc ])
-    [True, True, True, True]
 
   -- milestone 39: poster language preference + harder release-tag cleaning
   check "m39 pickByLanguage: en and no-lang entries first (stable), rest after"
@@ -5415,117 +5094,58 @@ main = do
   check "m111 importComplete: no match, query FAILED -> False (fail-closed)"
     (importComplete False sts37 "Nope" Nothing) False
 
-  -- m38 live: markImported gated on the live mock-deluge status
-  case mPy of
-    Nothing -> putStrLn "PASS: m38 mock-deluge IO tests skipped (python3 not in PATH)"
-    Just _ -> do
-      let m38dir = "/tmp/fms-m38-state"
-          m38dl = m38dir </> "downloads"
-          m38mock = "/tmp/fms-m38-mock"
-          m38log = m38mock </> "calls.log"
-          cfg38 = cfg27 { configStateDir = m38dir, configDownloadDir = m38dl
-                        , configDelugeUrl = "http://127.0.0.1:8915/json", configDelugePassword = "deluge" }
-          mockSrc38 = unlines
-            [ "import json, sys"
-            , "from http.server import BaseHTTPRequestHandler, HTTPServer"
-            , "port = int(sys.argv[1]); log = sys.argv[2]; mode = sys.argv[3]"
-            , "state = {'connected': False}"
-            , "class H(BaseHTTPRequestHandler):"
-            , "    def log_message(self, *a): pass"
-            , "    def do_POST(self):"
-            , "        n = int(self.headers.get('Content-Length', 0))"
-            , "        req = json.loads(self.rfile.read(n))"
-            , "        m = req.get('method', '')"
-            , "        res = None; cookie = False"
-            , "        if m == 'auth.login':"
-            , "            res = 'sess123' if req.get('params', [''])[0] == 'deluge' else False; cookie = res != False"
-            , "        elif m == 'web.get_hosts':"
-            , "            res = [['host-1', '127.0.0.1', 58846, 'localclient', '']]"
-            , "        elif m == 'web.connect':"
-            , "            state['connected'] = True; res = True"
-            , "        elif m == 'web.connected':"
-            , "            res = state['connected']"
-            , "        elif m == 'core.get_torrents_status' and state['connected']:"
-            , "            if mode == 'full':"
-            , "                res = {'t1': {'name': 'Shrek.2001.1080p.BluRay.x265-LAMA', 'state': 'Seeding', 'progress': 100.0, 'download_payload_rate': 0, 'num_seeds': 5, 'num_peers': 9}}"
-            , "            else:"
-            , "                res = {'t1': {'name': 'Shrek.2001.1080p.BluRay.x265-LAMA', 'state': 'Downloading', 'progress': 50.0, 'download_payload_rate': 2048, 'num_seeds': 0, 'num_peers': 2}}"
-            , "        payload = json.dumps({'result': res, 'error': None, 'id': req.get('id')}).encode()"
-            , "        self.send_response(200)"
-            , "        self.send_header('Content-Type', 'application/json')"
-            , "        if cookie:"
-            , "            self.send_header('Set-Cookie', 'deluge_web_session=sess123; Path=/')"
-            , "        self.send_header('Content-Length', str(len(payload)))"
-            , "        self.end_headers()"
-            , "        self.wfile.write(payload)"
-            , "srv = HTTPServer(('127.0.0.1', port), H)"
-            , "open(log + '.ready', 'w').write('ok')"
-            , "srv.serve_forever()" ]
-          r38 = (mkReq "Shrek 2001" Downloading) { reqId = "r38"
-                 , reqSourceRelease = Just "Shrek 2001 1080p BluRay x265-LAMA" }
-      resetDir m38dir
-      resetDir m38mock
-      createDirectoryIfMissing True m38mock
-      createDirectoryIfMissing True m38dl
-      writeFile (m38mock </> "mock.py") mockSrc38
-      writeFile (m38dl </> "Shrek.2001.1080p.BluRay.x265-LAMA.mkv") "videobytes"
-      env38 <- newAppEnv cfg38
-      _ <- runApp env38 (loadRequestsIntoState >> loadRequestSettingsIntoState >> insertRequest r38)
-      let runMock mode act = do
-            -- m111: remove any stale .ready from a previous mock run so
-            -- waitForFile actually waits for THIS mock to start
-            removeFile (m38log ++ ".ready") `catch` \(_ :: SomeException) -> pure ()
-            bracket
-              (createProcess (proc "python3" [m38mock </> "mock.py", "8915", m38log, mode]))
-              (\(_, _, _, ph) -> terminateProcess ph >> waitForProcess ph)
-              (\_ -> do
-                rok <- waitForFile (m38log ++ ".ready") 40
-                if not rok then putStrLn "PASS: m38 mock phase skipped (mock did not start)" else act)
-      let basicOf = map (\(n, s, p, r, _, _, _, _) -> (n, s, p, r)) . either (const []) id
-          statusOkOf = either (const False) (const True)
-          reqRespBody r = case r of
-            Right (ResponseBuilder _ _ b) -> LBS.toStrict (toLazyByteString b)
-            _ -> ""
-          runReqRoute rq = case firstMatch requestsRoutes "GET" ["Requests"] of
-            Just (rt, caps2) -> runApp env38 (routeHandler rt caps2 rq)
-            Nothing          -> pure (Left (NotFound "no route"))
-      runMock "half" $ do
-        _ <- runApp env38 (fetchTorrentStatuses >>= \est -> listRequests >>= markImported (statusOkOf est) (basicOf est))
-        st38a <- runApp env38 (fmap reqStatus <$> getRequest "r38")
-        check "m38 live: torrent at 50% with file present -> stays Downloading"
-          (either (const Nothing) id st38a) (Just Downloading)
-        -- GET /Requests against the live mock deluge (half mode: 0 seeds / 2 peers
-        -- at 50%): rows carry the live Seeds/Peers values
-        rLive <- runReqRoute defaultRequest
-        check "GET /Requests with live mock deluge: body rows carry Seeds/Peers values"
-          [ "\"Seeds\":0" `BSC.isInfixOf` reqRespBody rLive
-          , "\"Peers\":2" `BSC.isInfixOf` reqRespBody rLive ]
-          [True, True]
-      runMock "full" $ do
-        _ <- runApp env38 (fetchTorrentStatuses >>= \est -> listRequests >>= markImported (statusOkOf est) (basicOf est))
-        st38b <- runApp env38 (fmap reqStatus <$> getRequest "r38")
-        check "m38 live: torrent Seeding 100% with file present -> Imported"
-          (either (const Nothing) id st38b) (Just Imported)
-      -- GET /Requests with deluge down: 200 and rows carry the Seeds/Peers keys as null
-      -- (empty download dir, so no auto-import / library rescan is triggered)
-      let rqDownDir = "/tmp/fms-m38-reqs-down"
-      resetDir rqDownDir
-      createDirectoryIfMissing True (rqDownDir </> "dl")
-      let cfgDown = cfg38 { configStateDir = rqDownDir, configDownloadDir = rqDownDir </> "dl"
-                          , configDelugeUrl = "http://127.0.0.1:1/json" }
-      envDown <- newAppEnv cfgDown
-      _ <- runApp envDown (loadRequestsIntoState >> loadRequestSettingsIntoState >> insertRequest r38)
-      let runReqDown rq = case firstMatch requestsRoutes "GET" ["Requests"] of
-            Just (rt, caps2) -> runApp envDown (routeHandler rt caps2 rq)
-            Nothing          -> pure (Left (NotFound "no route"))
-      rDown <- runReqDown defaultRequest
-      check "GET /Requests with deluge down -> 200"
-        [ case rDown of Right (ResponseBuilder st _ _) -> statusCode st; _ -> 0 ] [200]
-      check "GET /Requests with deluge down: rows carry Seeds/Peers keys as null"
-        [ "\"Requests\":[" `BSC.isInfixOf` reqRespBody rDown
-        , "\"Seeds\":null" `BSC.isInfixOf` reqRespBody rDown
-        , "\"Peers\":null" `BSC.isInfixOf` reqRespBody rDown ]
-        [True, True, True]
+  -- m38 live: markImported gated on the live torrent status (phase 3: the
+  -- native libtorrent client replaced the mock-deluge poll; the status
+  -- lists below have exactly the shape fetchTorrentStatuses produces)
+  do
+    let m38dir = "/tmp/fms-m38-state"
+        m38dl = m38dir </> "downloads"
+        cfg38 = cfg27 { configStateDir = m38dir, configDownloadDir = m38dl }
+        r38 = (mkReq "Shrek 2001" Downloading) { reqId = "r38"
+               , reqSourceRelease = Just "Shrek 2001 1080p BluRay x265-LAMA" }
+        stsHalf = [("Shrek.2001.1080p.BluRay.x265-LAMA", "Downloading", 50.0, 2048.0)]
+        stsFull = [("Shrek.2001.1080p.BluRay.x265-LAMA", "Seeding", 100.0, 0.0)]
+    resetDir m38dir
+    createDirectoryIfMissing True m38dl
+    writeFile (m38dl </> "Shrek.2001.1080p.BluRay.x265-LAMA.mkv") "videobytes"
+    env38 <- newAppEnv cfg38
+    _ <- runApp env38 (loadRequestsIntoState >> loadRequestSettingsIntoState >> insertRequest r38)
+    _ <- runApp env38 (listRequests >>= markImported True stsHalf)
+    st38a <- runApp env38 (fmap reqStatus <$> getRequest "r38")
+    check "m38 live: torrent at 50% with file present -> stays Downloading"
+      (either (const Nothing) id st38a) (Just Downloading)
+    _ <- runApp env38 (listRequests >>= markImported True stsFull)
+    st38b <- runApp env38 (fmap reqStatus <$> getRequest "r38")
+    check "m38 live: torrent Seeding 100% with file present -> Imported"
+      (either (const Nothing) id st38b) (Just Imported)
+    -- GET /Requests with the native client disabled: 200 and rows carry
+    -- the Seeds/Peers keys as null (empty download dir, so no auto-import
+    -- / library rescan is triggered)
+    let rqDownDir = "/tmp/fms-m38-reqs-down"
+    resetDir rqDownDir
+    createDirectoryIfMissing True (rqDownDir </> "dl")
+    let cfgDown = cfg38 { configStateDir = rqDownDir, configDownloadDir = rqDownDir </> "dl" }
+    setEnv "FMS_TORRENT_ENABLED" "false"
+    envDown <- newAppEnv cfgDown
+    _ <- runApp envDown (loadRequestsIntoState >> loadRequestSettingsIntoState >> insertRequest r38)
+    estDown <- runApp envDown fetchTorrentStatuses
+    check "fetchTorrentStatuses with the native client disabled -> Left"
+      (either (const False) (either (const True) (const False)) estDown) True
+    let reqRespBody r = case r of
+          Right (ResponseBuilder _ _ b) -> LBS.toStrict (toLazyByteString b)
+          _ -> ""
+        runReqDown rq = case firstMatch requestsRoutes "GET" ["Requests"] of
+          Just (rt, caps2) -> runApp envDown (routeHandler rt caps2 rq)
+          Nothing          -> pure (Left (NotFound "no route"))
+    rDown <- runReqDown defaultRequest
+    unsetEnv "FMS_TORRENT_ENABLED"
+    check "GET /Requests with torrent client disabled -> 200"
+      [ case rDown of Right (ResponseBuilder st _ _) -> statusCode st; _ -> 0 ] [200]
+    check "GET /Requests with torrent client disabled: rows carry Seeds/Peers keys as null"
+      [ "\"Requests\":[" `BSC.isInfixOf` reqRespBody rDown
+      , "\"Seeds\":null" `BSC.isInfixOf` reqRespBody rDown
+      , "\"Peers\":null" `BSC.isInfixOf` reqRespBody rDown ]
+      [True, True, True]
 
   -- milestone 45: episodes refresh via TMDB TV search (mock /search/tv)
   case mPy of

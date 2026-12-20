@@ -14,7 +14,6 @@ module FMS.Modules.Requests.Types
   ) where
 
 import Data.Aeson (FromJSON (..), ToJSON (..), Value, object, withObject, (.:), (.:?), (.!=), (.=))
-import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Aeson.Types (Parser)
@@ -186,43 +185,39 @@ duplicateOf title reqs =
 
 -- | Persisted download-client settings (m27): @stateDir/requests-settings.json@.
 -- On first boot (file absent) the values are seeded from the env config
--- ('settingsFromConfig'); afterwards the saved values win.
+-- ('settingsFromConfig'); afterwards the saved values win. Phase 3
+-- (libtorrent-integration.org): the Deluge url/password fields are gone --
+-- the native libtorrent client is in-process, so there is nothing to
+-- connect to. Old persisted files with delugeUrl/delugePassword keys still
+-- load (unknown keys are ignored).
 data RequestSettings = RequestSettings
-  { rsDelugeUrl       :: !Text          -- ^ Deluge web JSON-RPC endpoint
-  , rsDelugePassword  :: !Text          -- ^ secret; redacted for non-admins
-  , rsDownloadDir     :: !Text          -- ^ download dir pushed to Deluge + auto-import folder
+  { rsDownloadDir     :: !Text          -- ^ download dir pushed to the torrent client + auto-import folder
   , rsAutoApproveGb   :: !(Maybe Double) -- ^ auto-approve threshold in GiB (Nothing = use env/default)
   } deriving (Eq, Show)
 
 -- | Persistence JSON: lowercase keys (like requests.json).
 instance ToJSON RequestSettings where
   toJSON s = object
-    [ "delugeUrl" .= rsDelugeUrl s
-    , "delugePassword" .= rsDelugePassword s
-    , "downloadDir" .= rsDownloadDir s
+    [ "downloadDir" .= rsDownloadDir s
     , "autoApproveGb" .= rsAutoApproveGb s
     ]
 
 instance FromJSON RequestSettings where
   parseJSON = withObject "RequestSettings" $ \o ->
     RequestSettings
-      <$> o .:? "delugeUrl"      .!= ""
-      <*> o .:? "delugePassword" .!= ""
-      <*> o .:? "downloadDir"    .!= ""
+      <$> o .:? "downloadDir"    .!= ""
       <*> o .:? "autoApproveGb"
 
 -- | A partial update posted to @POST /Requests/Settings@. Outer 'Nothing'
 -- = leave unchanged; for 'spAutoApproveGb' the inner 'Nothing' clears the
 -- override (back to the env/default threshold).
 data SettingsPatch = SettingsPatch
-  { spDelugeUrl      :: Maybe Text
-  , spDelugePassword :: Maybe Text
-  , spDownloadDir    :: Maybe Text
+  { spDownloadDir    :: Maybe Text
   , spAutoApproveGb  :: Maybe (Maybe Double)
   }
 
 emptySettingsPatch :: SettingsPatch
-emptySettingsPatch = SettingsPatch Nothing Nothing Nothing Nothing
+emptySettingsPatch = SettingsPatch Nothing Nothing
 
 -- | Decode a possibly-present field under its PascalCase OR camelCase key
 -- (m27 settings POST accepts both shapes).
@@ -244,32 +239,20 @@ fieldAny name o =
 instance FromJSON SettingsPatch where
   parseJSON = withObject "SettingsPatch" $ \o ->
     SettingsPatch
-      <$> fieldAny "DelugeUrl" o
-      <*> fieldAny "DelugePassword" o
-      <*> fieldAny "DownloadDir" o
+      <$> fieldAny "DownloadDir" o
       <*> fieldAny "AutoApproveGb" o
 
 -- | Pure: seed the settings from the env-derived config (first boot only).
 settingsFromConfig :: Config -> RequestSettings
 settingsFromConfig cfg = RequestSettings
-  { rsDelugeUrl = configDelugeUrl cfg
-  , rsDelugePassword = configDelugePassword cfg
-  , rsDownloadDir = T.pack (configDownloadDir cfg)
+  { rsDownloadDir = T.pack (configDownloadDir cfg)
   , rsAutoApproveGb = Just (fromIntegral (configRequestAutoApproveGb cfg))
   }
 
 -- | Pure: apply a partial update (merge).
 mergeSettings :: RequestSettings -> SettingsPatch -> RequestSettings
 mergeSettings s p = s
-  { rsDelugeUrl = maybe (rsDelugeUrl s) id (spDelugeUrl p)
-  -- m91: an empty-string password patch means "keep current" (the GET
-  -- response no longer carries the secret, so the UI sends blank when
-  -- the user did not type a new one)
-  , rsDelugePassword = case spDelugePassword p of
-      Nothing -> rsDelugePassword s
-      Just pw | T.null (T.strip pw) -> rsDelugePassword s
-      Just pw -> pw
-  , rsDownloadDir = maybe (rsDownloadDir s) id (spDownloadDir p)
+  { rsDownloadDir = maybe (rsDownloadDir s) id (spDownloadDir p)
   , rsAutoApproveGb = case spAutoApproveGb p of
       Nothing -> rsAutoApproveGb s
       Just m  -> m
@@ -281,15 +264,11 @@ effectiveAutoApproveGb :: Config -> RequestSettings -> Double
 effectiveAutoApproveGb cfg s =
   maybe (fromIntegral (configRequestAutoApproveGb cfg)) id (rsAutoApproveGb s)
 
--- | API JSON (PascalCase). SECURITY (m91): 'DelugePassword' is ALWAYS
--- redacted to null -- even admins never get the secret back over the API
--- (same pattern as indexer ApiKey/Cookie); a blank password in a POST
--- patch keeps the stored one (see 'mergeSettings'). The isAdmin flag is
--- kept for signature compatibility but no longer unredacts.
+-- | API JSON (PascalCase). Phase 3: no Deluge fields remain -- the native
+-- torrent client is in-process. The isAdmin flag is kept for signature
+-- compatibility.
 settingsPublicJson :: Bool -> RequestSettings -> Value
 settingsPublicJson _isAdmin s = object
-  [ "DelugeUrl" .= rsDelugeUrl s
-  , "DelugePassword" .= Aeson.Null
-  , "DownloadDir" .= rsDownloadDir s
+  [ "DownloadDir" .= rsDownloadDir s
   , "AutoApproveGb" .= rsAutoApproveGb s
   ]

@@ -9,26 +9,36 @@ module FMS.Modules.Requests.Monad
   , loadRequestSettingsIntoState
   , getRequestSettings
   , updateRequestSettings
+  , torrentClientStateKey
+  , getTorrentClient
   ) where
 
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO)
+import Control.Exception (SomeException, try)
 import Control.Monad.IO.Class (liftIO)
-import Control.Monad.Reader (asks)
+import Control.Monad.Reader (ask, asks)
+import Data.Char (toLower)
+import Data.Dynamic (toDyn)
 import Data.HashMap.Strict (HashMap)
 import qualified Data.HashMap.Strict as HM
+import Data.IORef (atomicModifyIORef')
 import Data.List (sortOn)
+import Data.Maybe (fromMaybe)
 import Data.Ord (Down (..))
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Clock (getCurrentTime)
 import System.Directory (createDirectoryIfMissing)
+import System.Environment (lookupEnv)
 import System.FilePath ((</>))
 import System.Random (newStdGen, randomRs)
+import Text.Read (readMaybe)
 
-import FMS.Core.Monad (AppM, envConfig, getState, putState)
+import FMS.Core.Monad (AppM, envConfig, envState, getState, putState)
 import FMS.Core.Types.Config (Config (..))
 import FMS.Modules.Requests.Persistence (loadRequestSettings, loadRequests, saveRequestSettings, saveRequests)
 import FMS.Modules.Requests.Types (Request (..), RequestSettings (..), RequestStatus (..), settingsFromConfig)
+import qualified FMS.Modules.Torrent.Client as TC
 
 -- | Namespaced key under which the requests module stashes its
 -- @TVar (HashMap Text Request)@ in the typed registry.
@@ -162,6 +172,68 @@ updateRequestSettings f = do
         readTVar tv
       liftIO (saveRequestSettings (requestSettingsFilePath cfg) updated)
       pure updated
+
+-- Phase 3: shared native libtorrent client ----------------------------------
+
+-- | Namespaced key for the shared native libtorrent client in the typed
+-- state registry (one session per app, shared by push / status reads /
+-- janitor).
+torrentClientStateKey :: Text
+torrentClientStateKey = "torrent.client"
+
+-- | The shared native libtorrent client (docs/libtorrent-integration.org,
+-- phase 3): ONE session per app, created lazily on first use and cached in
+-- the typed state registry (the 'logBufTVar' pattern). Replaces the
+-- per-call Deluge HTTP login/connect dance — there is no daemon anymore.
+--
+-- * Download dir: the effective request settings ('rsDownloadDir'); it is
+--   the session's default save path. Changing DownloadDir at runtime
+--   affects the auto-import scan immediately; the session save path is
+--   fixed at creation (restart to move it).
+-- * Listen port: @FMS_TORRENT_LISTEN_PORT@ (default 44668, the gluetun
+--   forwarded port), overridden by gluetun's @forwarded_port@ file under
+--   the state dir when it holds a valid port (TC.resolveListenPort).
+-- * @FMS_TORRENT_ENABLED=false@ (or 0/no) disables the client: every call
+--   returns Left and requests fail gracefully.
+--
+-- Never throws; Left carries the error text.
+getTorrentClient :: AppM (Either Text TC.TorrentClient)
+getTorrentClient = do
+  m <- getState torrentClientStateKey
+  case m of
+    Just c -> pure (Right c)
+    Nothing -> do
+      mEnabled <- liftIO (lookupEnv "FMS_TORRENT_ENABLED")
+      if maybe False (\v -> map toLower v `elem` ["false", "0", "no"]) mEnabled
+        then pure (Left "native torrent client disabled (FMS_TORRENT_ENABLED)")
+        else do
+          cfg <- asks envConfig
+          s <- getRequestSettings
+          mPort <- liftIO (lookupEnv "FMS_TORRENT_LISTEN_PORT")
+          let port = fromMaybe 44668 (mPort >>= readMaybe)
+              ccfg = TC.defaultClientConfig
+                { TC.ccDownloadDir = T.unpack (rsDownloadDir s)
+                , TC.ccListenPort = port
+                , TC.ccForwardedPortFile =
+                    Just (configStateDir cfg </> "gluetun" </> "forwarded_port")
+                }
+          ec <- liftIO (try (TC.newClient ccfg))
+          case ec of
+            Left (e :: SomeException) -> pure (Left (T.pack (show e)))
+            Right c -> do
+              env <- ask
+              -- Insert-if-absent: concurrent first callers may both create
+              -- a session; the loser is closed deterministically.
+              inserted <- liftIO $ atomicModifyIORef' (envState env) $ \reg ->
+                case HM.lookup torrentClientStateKey reg of
+                  Just _  -> (reg, False)
+                  Nothing -> (HM.insert torrentClientStateKey (toDyn c) reg, True)
+              if inserted
+                then pure (Right c)
+                else do
+                  liftIO (TC.closeClient c)
+                  m2 <- getState torrentClientStateKey
+                  pure (maybe (Left "torrent client init race") Right m2)
 
 -- Internals ---------------------------------------------------------------
 

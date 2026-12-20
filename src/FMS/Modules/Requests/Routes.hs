@@ -27,7 +27,7 @@ import qualified Network.Wai as Wai
 
 import FMS.Core.Module (Route, Segment (..), delete, get, jsonResponse, post)
 import FMS.Core.Monad (AppError (..), AppM, MonadLog (..), envConfig, runApp)
-import FMS.Modules.Indexers (resolveReleaseBytes)
+import FMS.Modules.Indexers.Routes (fetchUrlBytes, resolveReleaseBytes)
 import FMS.Core.Query (queryParams)
 import FMS.Core.Types.Config (Config (..))
 import FMS.Core.Types.MediaItem (MediaItem (..))
@@ -40,9 +40,9 @@ import FMS.Modules.Metadata.Monad (MonadMetadata (..), fetchAndStoreTmdbImages, 
 import FMS.Modules.Metadata.Types (MediaMetadata (..), MetadataSettings (..), msTmdbApiKey)
 import FMS.Modules.Metadata.Nfo (episodeNfoXml, movieNfoXml, tvShowNfoXml)
 import FMS.Modules.Metadata.Api.Types (TmdbResult (..), cleanTitleForProvider, pickTmdbResult, releaseYear)
-import FMS.Modules.Requests.Monad (MonadRequests (..), getRequestSettings, newRequestId, updateRequestSettings)
+import FMS.Modules.Requests.Monad (MonadRequests (..), getRequestSettings, getTorrentClient, newRequestId, updateRequestSettings)
 import FMS.Modules.AnnounceTrackers (currentAnnounceTrackers)
-import FMS.Modules.Requests.Push (autoApproveSize, delugeLoginTest, delugeTorrentStatusesRich, importComplete, matchTorrentName, matchesDownloadAny, matchesRequestDownload, matchesTorrentTitle, parseProxiedPath, pushRequest)
+import FMS.Modules.Requests.Push (autoApproveSize, importComplete, matchTorrentName, matchesDownloadAny, matchesRequestDownload, matchesTorrentTitle, parseProxiedPath, pushRequest, torrentStatuses, torrentStatusesRich)
 import FMS.Modules.Requests.Types (Request (..), RequestSettings (..), RequestStatus (..), SettingsPatch (..), duplicateOf, effectiveAutoApproveGb, mergeSettings, settingsPublicJson)
 
 jsonCT :: ResponseHeaders
@@ -107,11 +107,11 @@ instance FromJSON CreateRequest where
 
 -- Handlers ------------------------------------------------------------------
 
--- | m80: the downloaded file is named after the live Deluge torrent, which
+-- | m80: the downloaded file is named after the live torrent, which
 -- can differ from the request title/release (magnet pushes) -- also match
 -- files against the matched torrent's name.
 m80TorrentFileMatch
-  :: [(Text, Text, Double, Double)]  -- ^ live deluge statuses
+  :: [(Text, Text, Double, Double)]  -- ^ live torrent statuses
   -> Text -> Maybe Text -> [FilePath] -> Bool
 m80TorrentFileMatch sts t rel fs =
   case matchTorrentName t rel sts of
@@ -121,9 +121,9 @@ m80TorrentFileMatch sts t rel fs =
 -- | m20b: mark Downloading requests as Imported when a media file whose
 -- (extension-stripped) name normalizes to the request title appears in
 -- the download dir. Persists the status change. m30: the download dir is
--- walked RECURSIVELY (Deluge saves into <downloads>/<Torrent.Name>/...);
--- 'scanDirectory' also filters isMediaFile and returns [] for a missing
--- dir.
+-- walked RECURSIVELY (the torrent client saves into
+-- <downloads>/<Torrent.Name>/...); 'scanDirectory' also filters isMediaFile
+-- and returns [] for a missing dir.
 markImported :: Bool -> [(Text, Text, Double, Double)] -> [Request] -> AppM ()
 markImported statusQueryOk statuses reqs = do
   s <- getRequestSettings   -- m27: effective (saved) download dir
@@ -133,7 +133,7 @@ markImported statusQueryOk statuses reqs = do
       toImport = [ r | r <- reqs, reqStatus r == Downloading
                      , matchesRequestDownload (reqTitle r) (reqSourceRelease r) files
                          || m80TorrentFileMatch statuses (reqTitle r) (reqSourceRelease r) files
-                     , importComplete statusQueryOk statuses (reqTitle r) (reqSourceRelease r) ]  -- m38/m111: only when the torrent is complete (fail-closed when deluge unreachable)
+                     , importComplete statusQueryOk statuses (reqTitle r) (reqSourceRelease r) ]  -- m38/m111: only when the torrent is complete (fail-closed when the client is unavailable)
   mapM_ markOne toImport
   -- A request import writes media / NFO sidecars into the download dir; scan
   -- once afterwards so the library sees them without waiting for the next
@@ -285,19 +285,25 @@ fromMaybe' :: Text -> Maybe Text -> Text
 fromMaybe' d Nothing  = d
 fromMaybe' _ (Just x) = x
 
--- | m38: fetch live Deluge torrent statuses ONCE per read (shared by
--- 'markImported' and 'attachLiveProgress'); graceful [] on any failure.
--- Rich 8-tuples (name, state, progress, rate, seeds, peers, distributed_copies, total_done) -- the
--- 4-tuple consumers project with 'basicStatuses'.
+-- | m38: fetch live torrent statuses from the native libtorrent session
+-- ONCE per read (shared by 'markImported' and 'attachLiveProgress');
+-- graceful Left on any failure. Rich 8-tuples (name, state, progress,
+-- rate, seeds, peers, copies, total_done) -- the 4-tuple consumers project
+-- with 'basicStatuses'.
 fetchTorrentStatuses :: AppM (Either String [(Text, Text, Double, Double, Int, Int, Double, Double)])
 fetchTorrentStatuses = do
-  s <- getRequestSettings
-  est <- liftIO (delugeTorrentStatusesRich (rsDelugeUrl s) (rsDelugePassword s))
-  case est of
+  ec <- getTorrentClient
+  case ec of
     Left err -> do
-      logWarn ("requests: deluge status query failed: " <> T.pack err)
-      pure (Left err)
-    Right sts -> pure (Right sts)
+      logWarn ("requests: torrent client unavailable: " <> err)
+      pure (Left (T.unpack err))
+    Right c -> do
+      est <- liftIO (torrentStatusesRich c)
+      case est of
+        Left err -> do
+          logWarn ("requests: torrent status query failed: " <> T.pack err)
+          pure (Left err)
+        Right sts -> pure (Right sts)
 
 -- | Projection of the rich status list down to the 4-tuple
 -- @(name, state, progress, rate)@ shape the file-matching / import-complete
@@ -305,12 +311,11 @@ fetchTorrentStatuses = do
 basicStatuses :: [(Text, Text, Double, Double, Int, Int, Double, Double)] -> [(Text, Text, Double, Double)]
 basicStatuses = map (\(n, s, p, r, _, _, _, _) -> (n, s, p, r))
 
--- | m37: fill live Deluge progress/state/seeds/peers/copies onto requests whose
--- title/release matches a live torrent by querying the Deluge web API
--- (core.get_torrents_status) with the effective settings. m50: ANY request
--- status is filled (not only Downloading), so an Imported-but-still-seeding
--- torrent keeps Progress 100 / TorrentState Seeding. Failure-graceful: on
--- any error the fields stay Nothing (null).
+-- | m37: fill live torrent progress/state/seeds/peers/copies onto requests
+-- whose title/release matches a live torrent in the native libtorrent
+-- session. m50: ANY request status is filled (not only Downloading), so an
+-- Imported-but-still-seeding torrent keeps Progress 100 / TorrentState
+-- Seeding. Failure-graceful: on any error the fields stay Nothing (null).
 attachLiveProgress :: [(Text, Text, Double, Double, Int, Int, Double, Double)] -> [Request] -> [Request]
 attachLiveProgress statuses reqs = map (fillOne statuses) reqs
   where
@@ -337,12 +342,12 @@ listRequestsHandler :: [(Text, Text)] -> Wai.Request -> AppM Response
 listRequestsHandler _captures req = do
   mUser <- currentUserFromReq req
   all0 <- listRequests
-  est <- fetchTorrentStatuses       -- m38: one Deluge query per read
+  est <- fetchTorrentStatuses       -- m38: one status query per read
   let sts = either (const []) id est   -- m92: keep graceful-[] but remember the error
       statusOk = either (const False) (const True) est  -- m111: fail-closed import
   markImported statusOk (basicStatuses sts) all0
   all' <- listRequests
-  let all'' = attachLiveProgress sts all'   -- m37: live Deluge progress/state/seeds/peers on rows
+  let all'' = attachLiveProgress sts all'   -- m37: live progress/state/seeds/peers on rows
   let isAdminUser = maybe True isAdmin mUser  -- open mode (no user) sees all
       qparams = queryParams (queryString req)
   filtered <- case lookup "userid" qparams of
@@ -368,7 +373,7 @@ getRequestHandler captures req = do
   rid <- captureId captures
   mUser <- currentUserFromReq req
   all0 <- listRequests
-  est <- fetchTorrentStatuses       -- m38: one Deluge query per read
+  est <- fetchTorrentStatuses       -- m38: one status query per read
   let sts = either (const []) id est
       statusOk = either (const False) (const True) est  -- m111: fail-closed import
   markImported statusOk (basicStatuses sts) all0
@@ -523,37 +528,46 @@ deleteRequestHandler captures req = do
 
 -- Internals -----------------------------------------------------------------
 
--- | Push the request's release to Deluge (or the download-dir fallback)
--- and advance the status to Downloading, or Failed with the error text.
+-- | Push the request's release to the native libtorrent session (or the
+-- download-dir fallback) and advance the status to Downloading, or Failed
+-- with the error text.
 pushAndAdvance :: Request -> AppM Request
 pushAndAdvance r = do
   env <- ask
-  s <- getRequestSettings   -- m27: effective (saved) deluge url/password/dir
+  s <- getRequestSettings   -- m27: effective (saved) download dir
   -- m21 fix: same-origin /Indexers/:id/Download?r=... URLs are resolved
   -- in-process (the HTTP route is auth-gated, so a loopback fetch would
-  -- 401 under FMS_REQUIRE_AUTH=true)
-  let resolveProxied path = case parseProxiedPath path of
-        Nothing -> pure (Left "not a proxied indexer path")
+  -- 401 under FMS_REQUIRE_AUTH=true); anything else is fetched directly
+  -- via the Indexers module's HTTP helper (phase 3: no HTTP client code
+  -- lives in the Requests module itself).
+  let resolveDownload path = case parseProxiedPath path of
         Just (iid, rid) -> do
           ea <- runApp env (resolveReleaseBytes iid rid)
           pure (either (Left . show) (either Left (Right . snd)) ea)
-  -- m62: attach the refreshed public announce-tracker list to the Deluge add
+        Nothing -> fetchUrlBytes [] 10000000 (T.unpack path)
+  -- m62: attach the refreshed public announce-tracker list to the add
   trackers <- currentAnnounceTrackers
-  eres <- liftIO (pushRequest (rsDelugeUrl s) (rsDelugePassword s)
-                (T.unpack (rsDownloadDir s)) (reqMagnet r) (reqDownloadUrl r) (reqTitle r)
-                trackers resolveProxied)
-  case eres of
-    Right () -> do
-      m <- setRequestStatus (reqId r) Downloading Nothing
-      pure (maybe r id m)
-    Left err -> do
+  ec <- getTorrentClient
+  case ec of
+    Left err -> failWith (T.unpack err)
+    Right c -> do
+      eres <- liftIO (pushRequest c (T.unpack (rsDownloadDir s))
+                (reqMagnet r) (reqDownloadUrl r) (reqTitle r) trackers resolveDownload)
+      case eres of
+        Right () -> do
+          m <- setRequestStatus (reqId r) Downloading Nothing
+          pure (maybe r id m)
+        Left err -> failWith err
+  where
+    failWith err = do
       m <- setRequestFailed (reqId r) (T.pack err)
       pure (maybe r id m)
 
 -- m27: download-client settings ---------------------------------------------
 
--- | @GET /Requests/Settings@ — any authenticated user; the Deluge password
--- is redacted (null) for non-admins (same pattern as indexer ApiKey).
+-- | @GET /Requests/Settings@ — any authenticated user. Phase 3: only
+-- DownloadDir/AutoApproveGb remain (the native torrent client is
+-- in-process; there is no Deluge url/password to configure).
 getSettingsHandler :: [(Text, Text)] -> Wai.Request -> AppM Response
 getSettingsHandler _captures req = do
   mUser <- currentUserFromReq req
@@ -561,9 +575,8 @@ getSettingsHandler _captures req = do
   pure (jsonResponse (settingsPublicJson (maybe False isAdmin mUser) s))
 
 -- | @POST /Requests/Settings@ — admin only (403 otherwise). Accepts any
--- subset of {DelugeUrl, DelugePassword, DownloadDir, AutoApproveGb}
--- (PascalCase or camelCase), merges into the saved settings, persists, and
--- returns the full settings object (the caller is admin, so unredacted).
+-- subset of {DownloadDir, AutoApproveGb} (PascalCase or camelCase), merges
+-- into the saved settings, persists, and returns the full settings object.
 postSettingsHandler :: [(Text, Text)] -> Wai.Request -> AppM Response
 postSettingsHandler _captures req = do
   _ <- requireAdmin req
@@ -571,31 +584,28 @@ postSettingsHandler _captures req = do
   patch <- case eitherDecode body of
     Left err -> throwError (BadRequest ("invalid JSON body: " <> T.pack err))
     Right v  -> pure v
-  -- validation: urls must be http(s), auto-approve must be >= 0
-  case spDelugeUrl patch of
-    Just u | not ("http://" `T.isPrefixOf` u || "https://" `T.isPrefixOf` u) ->
-      throwError (BadRequest "DelugeUrl must be an http(s) URL")
-    _ -> pure ()
+  -- validation: auto-approve must be >= 0
   case spAutoApproveGb patch of
     Just (Just gb) | gb < 0 -> throwError (BadRequest "AutoApproveGb must be >= 0")
     _ -> pure ()
   s <- updateRequestSettings (\old -> mergeSettings old patch)
   pure (jsonResponse (settingsPublicJson True s))
 
--- | @POST /Requests/Settings/Test@ — admin only. Optionally accepts a
--- settings body to test (not persisted); otherwise tests the effective
--- saved settings with a bare Deluge auth.login. Always 200 with
--- {ok:true} or {ok:false, error} — never 500.
+-- | @POST /Requests/Settings/Test@ — admin only. Phase 3: the native
+-- libtorrent client is in-process, so \"test\" means the shared session
+-- can be acquired and queried (a settings body is accepted for API
+-- compatibility but not needed). Always 200 with {ok:true} or
+-- {ok:false, error} — never 500.
 testSettingsHandler :: [(Text, Text)] -> Wai.Request -> AppM Response
 testSettingsHandler _captures req = do
   _ <- requireAdmin req
-  body <- liftIO (strictRequestBody req)
-  mPatch <- case eitherDecode body of
-    Left _   -> pure Nothing   -- empty/invalid body: test the saved settings
-    Right (p :: SettingsPatch) -> pure (Just p)
-  base <- getRequestSettings
-  let s = maybe base (\p -> mergeSettings base p) mPatch
-  eres <- liftIO (delugeLoginTest (rsDelugeUrl s) (rsDelugePassword s))
+  _ <- liftIO (strictRequestBody req)
+  ec <- getTorrentClient
+  eres <- case ec of
+    Left err -> pure (Left (T.unpack err))
+    Right c  -> do
+      est <- liftIO (torrentStatuses c)
+      pure (either Left (const (Right ())) est)
   pure $ jsonResponse $ case eres of
     Right () -> object [ "Ok" .= True ]
     Left err -> object [ "Ok" .= False, "Error" .= T.pack err ]

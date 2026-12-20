@@ -21,8 +21,9 @@ import FMS.Core.Types.Config (Config (..), normalizeHwAccel, validateConfig)
 import FMS.Core.Types.ServerConfig
   ( ServerConfig (..), loadServerConfig, serverConfigFilePath )
 import FMS.Modules.Torrent.Client
-  ( ClientConfig (..), TorrentClient, TorrentInfo (..), defaultClientConfig
-  , addMagnet, listTorrents, withClient )
+  ( ClientConfig (..), SessionStats (..), TorrentClient, TorrentInfo (..)
+  , addMagnet, defaultClientConfig, getSessionStats, listTorrents
+  , resolveListenPort, withClient )
 import FMS.Server (runServer)
 
 -- | Entry point (docs/roadmap.org milestone 1, milestone 1b, milestone
@@ -233,21 +234,31 @@ main = do
     Nothing -> pure ()
   runServer cfg
 
--- | Phase 1 libtorrent PoC (docs/libtorrent-integration.org): create a
--- session, add the magnet, then poll the torrent list every 2s for 30s
--- and print progress. Save dir comes from FMS_TORRENT_DOWNLOAD_DIR (or
--- FMS_DOWNLOAD_DIR, or ./downloads); listen port from
--- FMS_TORRENT_LISTEN_PORT (default 44668, the gluetun forwarded port).
+-- | Phase 1/2 libtorrent PoC (docs/libtorrent-integration.org): create a
+-- session, add the magnet, then poll the torrent list and session stats
+-- every 2s for 30s and print progress. Save dir comes from
+-- FMS_TORRENT_DOWNLOAD_DIR (or FMS_DOWNLOAD_DIR, or ./downloads); listen
+-- port from FMS_TORRENT_LISTEN_PORT (default 44668), overridden by the
+-- gluetun forwarded-port file (FMS_TORRENT_FORWARDED_PORT_FILE, default
+-- ./var/gluetun/forwarded_port) when it holds a valid port.
 runTorrentTest :: String -> IO ()
 runTorrentTest magnet = do
   mTorDir <- lookupEnv "FMS_TORRENT_DOWNLOAD_DIR"
   mDlDir  <- lookupEnv "FMS_DOWNLOAD_DIR"
   mPort   <- lookupEnv "FMS_TORRENT_LISTEN_PORT"
+  mFwdFile <- lookupEnv "FMS_TORRENT_FORWARDED_PORT_FILE"
   let dlDir = fromMaybe (fromMaybe "./downloads" mDlDir) mTorDir
       port  = fromMaybe 44668 (mPort >>= readMaybe)
+      fwdFile = fromMaybe "./var/gluetun/forwarded_port" mFwdFile
   createDirectoryIfMissing True dlDir
-  putStrLn ("[torrent-test] dir=" ++ dlDir ++ " listen-port=" ++ show port)
-  let cfg = defaultClientConfig { ccDownloadDir = dlDir, ccListenPort = port }
+  let cfg = defaultClientConfig
+        { ccDownloadDir = dlDir
+        , ccListenPort = port
+        , ccForwardedPortFile = Just fwdFile
+        }
+  effPort <- resolveListenPort cfg
+  putStrLn ("[torrent-test] dir=" ++ dlDir ++ " listen-port=" ++ show effPort
+            ++ " forwarded-port-file=" ++ fwdFile)
   withClient cfg $ \client -> do
     added <- addMagnet client (T.pack magnet)
     case added of
@@ -267,6 +278,10 @@ runTorrentTest magnet = do
         Left err  -> hPutStrLn stderr ("[torrent-test] list failed: " ++ show err)
         Right []  -> putStrLn "[torrent-test] (no torrents in session)"
         Right tis -> mapM_ (putStrLn . formatStatus) tis
+      sr <- getSessionStats client
+      case sr of
+        Left err -> hPutStrLn stderr ("[torrent-test] stats failed: " ++ show err)
+        Right ss -> putStrLn (formatStats ss)
       poll client (n - 1)
 
 -- | One human-readable progress line for the PoC output.
@@ -281,3 +296,16 @@ formatStatus ti =
     (tiSeeds ti)
     (tiPeers ti)
     (tiEta ti)
+
+-- | One session-stats line for the PoC output (phase 2).
+formatStats :: SessionStats -> String
+formatStats ss =
+  printf "[torrent-test] session: down %.0f B  up %.0f B  %d B/s down  %d B/s up  peers %d  torrents %d  dht %d nodes / %d torrents"
+    (ssTotalDownload ss)
+    (ssTotalUpload ss)
+    (ssDownRate ss)
+    (ssUpRate ss)
+    (ssNumPeers ss)
+    (ssNumTorrents ss)
+    (ssDhtNodes ss)
+    (ssDhtTorrents ss)

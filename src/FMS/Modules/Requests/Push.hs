@@ -833,12 +833,16 @@ delugeReaddTorrent delugeUrl delugePassword downloadDir magnet hash trackers = d
 -- Deluge torrent matches (by title/release name), only when it is complete
 -- (progress >= 99.9 or state Seeding) -- Deluge creates the file
 -- immediately and fills it progressively. When no torrent matches (fallback
--- file mode), keep the file-exists behavior -- BUT only when the status
--- query actually succeeded ('statusQueryOk'). m111: fail-closed -- when
--- Deluge is unreachable the status list is empty, and an empty list must
--- NOT mark any matching file (even partial) as Imported.
+-- file mode), keep the file-exists behavior. m111: fail-closed -- when
+-- no live Deluge torrent matches (either Deluge is unreachable and the
+-- status list is empty, or Deluge is reachable but no torrent name matches
+-- the request title/release), return False. A matching file on disk is NOT
+-- sufficient evidence of completion -- Deluge creates files immediately
+-- and fills them progressively, so a partial file must never mark a request
+-- Imported. The request stays Downloading until the live torrent reports
+-- >= 99.9% or Seeding.
 importComplete :: Bool -> [(Text, Text, Double, Double)] -> Text -> Maybe Text -> Bool
-importComplete statusQueryOk statuses title mRelease =
+importComplete _statusQueryOk statuses title mRelease =
   case matchTorrentProgress title mRelease statuses of
     Just (p, st) -> p >= 99.9 || st == "Seeding"
-    Nothing      -> statusQueryOk
+    Nothing      -> False

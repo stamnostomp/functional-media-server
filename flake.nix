@@ -24,7 +24,21 @@
             functional-media-server =
               (hsuper.callCabal2nix "functional-media-server" ./. { }).overrideAttrs (old: {
                 nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.makeWrapper ];
-                buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.ffmpeg ];
+                buildInputs = (old.buildInputs or [ ]) ++ [
+                  pkgs.ffmpeg
+                  # Native torrent client (docs/libtorrent-integration.org,
+                  # phase 1). Pinned to the 2.0 series — 2.0.15 at the locked
+                  # nixpkgs rev — whose C++ API is wrapped by cbits/lt_wrapper.cpp
+                  # (libtorrent 2.x ships no C API). boost is needed at compile
+                  # time because libtorrent's public headers include boost
+                  # headers; the nix cc-wrapper propagates both include paths.
+                  pkgs.libtorrent-rasterbar-2_0_x
+                  pkgs.boost
+                ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+                  # libstdc++ for linking the C++ wrapper objects (ld-options
+                  # in the cabal file passes -lstdc++).
+                  pkgs.stdenv.cc.cc.lib
+                ];
                 postInstall = (old.postInstall or "") + ''
                   wrapProgram $out/bin/fms \
                     --prefix PATH : ${pkgs.ffmpeg}/bin
@@ -88,6 +102,10 @@
               ghc
               haskell-language-server
               ffmpeg
+              # Keep cabal builds inside the devShell working with the
+              # native torrent client (same pin as the package above).
+              libtorrent-rasterbar-2_0_x
+              boost
             ];
           };
       });

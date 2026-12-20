@@ -66,6 +66,7 @@ parseCliArgs = go []
       , ("tls-cert",            ("tls-cert", True))
       , ("tls-key",             ("tls-key", True))
       , ("ui-dir",              ("ui-dir", True))
+      , ("torrent-test",        ("torrent-test", True))
       ]
 
 -- | ASCII usage text printed by @--help@.
@@ -97,6 +98,9 @@ cliUsage = unlines
   , "  --tls-cert PATH         TLS certificate PEM, enables HTTPS (env FMS_TLS_CERT)"
   , "  --tls-key PATH          TLS private key PEM (env FMS_TLS_KEY; both required)"
   , "  --ui-dir PATH           serve the stamno-media Elm UI from PATH (env FMS_UI_DIR, config.json \"uiDir\")"
+  , "  --torrent-test MAGNET   libtorrent PoC: add magnet, poll status every 2s for 30s, exit"
+  , "  (env FMS_TORRENT_DOWNLOAD_DIR  torrent-test save dir; default FMS_DOWNLOAD_DIR or ./downloads)"
+  , "  (env FMS_TORRENT_LISTEN_PORT   torrent-test listen port; default 44668)"
   , "  (env FMS_JACKETT_URL / FMS_JACKETT_API_KEY   Jackett tracker to seed on first boot; m20b)"
   , "  (env FMS_DELUGE_URL / FMS_DELUGE_PASSWORD    Deluge web JSON-RPC push target; m20b)"
   , "  (env FMS_DOWNLOAD_DIR                        download dir, also a library folder; default <stateDir>/downloads)"

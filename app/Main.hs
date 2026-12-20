@@ -1,15 +1,17 @@
 module Main (main) where
 
 import Control.Applicative ((<|>))
+import Control.Concurrent (threadDelay)
 import Control.Monad (unless, when)
 import Data.Char (toLower)
 import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Text as T
-import System.Directory (doesDirectoryExist, doesFileExist)
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist)
 import System.Environment (getArgs, lookupEnv)
 import System.Exit (ExitCode (..), exitSuccess, exitWith)
 import System.IO (BufferMode (..), hPutStrLn, hSetBuffering, stderr, stdout)
 import System.FilePath ((</>))
+import Text.Printf (printf)
 import Text.Read (readMaybe)
 
 import FMS (name, version)
@@ -18,6 +20,9 @@ import FMS.Core.Router (parseCorsOrigins)
 import FMS.Core.Types.Config (Config (..), normalizeHwAccel, validateConfig)
 import FMS.Core.Types.ServerConfig
   ( ServerConfig (..), loadServerConfig, serverConfigFilePath )
+import FMS.Modules.Torrent.Client
+  ( ClientConfig (..), TorrentClient, TorrentInfo (..), defaultClientConfig
+  , addMagnet, listTorrents, withClient )
 import FMS.Server (runServer)
 
 -- | Entry point (docs/roadmap.org milestone 1, milestone 1b, milestone
@@ -59,6 +64,13 @@ main = do
   if lookup "version" cli == Just ""
     then putStrLn (name ++ " " ++ version) >> exitSuccess
     else pure ()
+  -- --torrent-test MAGNET: native libtorrent proof of concept
+  -- (docs/libtorrent-integration.org, phase 1). Short-circuits the server
+  -- like --help/--version: add the magnet, poll status every 2s for 30s,
+  -- print progress, exit.
+  case lookup "torrent-test" cli of
+    Just magnet -> runTorrentTest magnet >> exitSuccess
+    Nothing     -> pure ()
   -- CLI values (highest precedence), then env, then config.json
   let cliV k = lookup k cli
       cliBool k = case cliV k of
@@ -220,3 +232,52 @@ main = do
         exitWith (ExitFailure 2)
     Nothing -> pure ()
   runServer cfg
+
+-- | Phase 1 libtorrent PoC (docs/libtorrent-integration.org): create a
+-- session, add the magnet, then poll the torrent list every 2s for 30s
+-- and print progress. Save dir comes from FMS_TORRENT_DOWNLOAD_DIR (or
+-- FMS_DOWNLOAD_DIR, or ./downloads); listen port from
+-- FMS_TORRENT_LISTEN_PORT (default 44668, the gluetun forwarded port).
+runTorrentTest :: String -> IO ()
+runTorrentTest magnet = do
+  mTorDir <- lookupEnv "FMS_TORRENT_DOWNLOAD_DIR"
+  mDlDir  <- lookupEnv "FMS_DOWNLOAD_DIR"
+  mPort   <- lookupEnv "FMS_TORRENT_LISTEN_PORT"
+  let dlDir = fromMaybe (fromMaybe "./downloads" mDlDir) mTorDir
+      port  = fromMaybe 44668 (mPort >>= readMaybe)
+  createDirectoryIfMissing True dlDir
+  putStrLn ("[torrent-test] dir=" ++ dlDir ++ " listen-port=" ++ show port)
+  let cfg = defaultClientConfig { ccDownloadDir = dlDir, ccListenPort = port }
+  withClient cfg $ \client -> do
+    added <- addMagnet client (T.pack magnet)
+    case added of
+      Left err -> do
+        hPutStrLn stderr ("[torrent-test] add magnet failed: " ++ show err)
+        exitWith (ExitFailure 1)
+      Right hash -> do
+        putStrLn ("[torrent-test] added, info-hash " ++ T.unpack hash)
+        poll client 15  -- 15 polls x 2s = 30s
+  where
+    poll :: TorrentClient -> Int -> IO ()
+    poll _ 0 = putStrLn "[torrent-test] 30s elapsed, done"
+    poll client n = do
+      threadDelay 2000000
+      r <- listTorrents client
+      case r of
+        Left err  -> hPutStrLn stderr ("[torrent-test] list failed: " ++ show err)
+        Right []  -> putStrLn "[torrent-test] (no torrents in session)"
+        Right tis -> mapM_ (putStrLn . formatStatus) tis
+      poll client (n - 1)
+
+-- | One human-readable progress line for the PoC output.
+formatStatus :: TorrentInfo -> String
+formatStatus ti =
+  printf "[torrent-test] %-40s %-18s %6.1f%%  down %8d B/s  up %8d B/s  seeds %3d  peers %3d  eta %ds"
+    (T.unpack (if T.null (tiName ti) then tiInfoHash ti else tiName ti))
+    (show (tiState ti))
+    (tiProgress ti)
+    (tiDownRate ti)
+    (tiUpRate ti)
+    (tiSeeds ti)
+    (tiPeers ti)
+    (tiEta ti)

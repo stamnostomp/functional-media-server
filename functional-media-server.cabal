@@ -119,6 +119,8 @@ library
                       FMS.Modules.Requests.Routes
                       FMS.Modules.Requests.Push
                       FMS.Modules.Requests.Janitor
+                      FMS.Modules.Torrent.FFI
+                      FMS.Modules.Torrent.Client
                       FMS.Modules.Torrents
                       FMS.Modules.Torrents.Types
                       FMS.Modules.Torrents.Client
@@ -188,6 +190,23 @@ library
                     , bcrypt
                     , random
                     , async
+
+    -- Native libtorrent client (docs/libtorrent-integration.org, phase 1).
+    -- libtorrent 2.x ships no C API, so cbits/lt_wrapper.cpp wraps the C++
+    -- API in an extern "C" ABI consumed by FMS.Modules.Torrent.FFI.
+    -- The library itself (libtorrent-rasterbar) and boost (whose headers
+    -- libtorrent's public headers include) come from buildInputs in
+    -- flake.nix; ld-options avoids cabal2nix system-library resolution.
+    cxx-sources:        cbits/lt_wrapper.cpp
+    cxx-options:        -std=c++17 -fPIC
+    include-dirs:       cbits
+    extra-source-files: cbits/lt_wrapper.h
+
+    -- C++ runtime: libstdc++ with gcc (Linux), libc++ with clang (Darwin).
+    if os(darwin)
+      ld-options:       -ltorrent-rasterbar -lc++
+    else
+      ld-options:       -ltorrent-rasterbar -lstdc++
 
     if os(linux)
       build-depends:  hinotify

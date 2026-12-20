@@ -1,0 +1,145 @@
+#+TITLE: libtorrent Integration — Phase 1 Implementation Notes
+#+AUTHOR: stamno
+#+DATE: 2026-12-19
+#+STARTUP: overview
+
+* Status
+
+Phase 1 (FFI bindings + proof of concept) of
+[[file:libtorrent-integration.org][libtorrent-integration.org]] is implemented.
+This file records what was built, the decisions behind it, and how to run
+the proof of concept.
+
+* What was added
+
+| File | Purpose |
+|------+---------|
+| ~cbits/lt_wrapper.h~ | C ABI consumed by the Haskell FFI (opaque session handle, ~lt_status_t~ snapshot struct, return-code conventions) |
+| ~cbits/lt_wrapper.cpp~ | Thin ~extern "C"~ wrapper around libtorrent's C++ API; compiled by cabal (~cxx-sources~) |
+| ~src/FMS/Modules/Torrent/FFI.hs~ | Raw ~foreign import ccall~ bindings + ~Storable LtStatus~ |
+| ~src/FMS/Modules/Torrent/Client.hs~ | Safe wrapper: ~ForeignPtr~ + finalizer, ~withClient~ bracket, ~Either TorrentError~ operations |
+| ~app/Main.hs~ | ~--torrent-test <magnet>~ PoC flag |
+| ~src/FMS/Core/Cli.hs~ | flag spec + usage text |
+| ~flake.nix~ | ~libtorrent-rasterbar-2_0_x~ + ~boost~ in buildInputs (package and devShell) |
+| ~functional-media-server.cabal~ | new modules, ~cxx-sources~, ~cxx-options~, ~include-dirs~, ~ld-options~ |
+
+* Key decisions
+
+** No C API in libtorrent 2.x — thin C++ wrapper instead
+
+libtorrent-rasterbar 2.x removed the old 1.2-era C bindings. The spec's
+fallback applies: a thin C wrapper (~cbits/lt_wrapper.cpp~) around the
+C++ API, compiled at build time via cabal's ~cxx-sources~ / ~cxx-options~
+(supported since Cabal 2.2; GHC >= 9.4 compiles them with the C++
+compiler via ~-pgmcxx~; nixpkgs GHC is 9.10).
+
+** Version pin
+
+~pkgs.libtorrent-rasterbar-2_0_x~ — the 2.0 series, which is *2.0.15 at
+the locked nixpkgs rev* (d5cc6833, flake.lock). The default
+~libtorrent-rasterbar~ attribute is the newer 2.1 series; we deliberately
+pin the mature 2.0 API. All wrapper API usage was verified against the
+v2.0.15 headers:
+
+- ~session(session_params const&)~, ~session_handle::add_torrent~,
+  ~get_torrents~, ~remove_torrent~, ~apply_settings~, ~pop_alerts~
+- ~parse_magnet_uri(string_view, error_code&)~
+- ~torrent_handle::status()~ (defaults to ~status_flags_t::all()~),
+  ~set_flags~/~unset_flags~ (not the deprecated pause/resume),
+  ~force_reannounce()~, ~info_hash()~
+- ~torrent_status::state_t~ values are *1..7* (checking_files=1,
+  downloading_metadata=2, downloading=3, finished=4, seeding=5,
+  allocating=6, checking_resume_data=7) — not 0..6
+- flag->integer conversions are *explicit* under ~TORRENT_ABI_VERSION >= 2~,
+  hence ~static_cast<int>(lt::alert_category::error)~
+- ~span~ lives in ~libtorrent::aux~, hence ~lt::aux::span<char const>~
+
+** boost in buildInputs
+
+libtorrent's public headers include boost headers
+(~boost/system/error_code.hpp~, ~boost/date_time/...~,
+~boost/range/combine.hpp~, ~boost/shared_array.hpp~), so ~pkgs.boost~
+must be present at compile time. The nix cc-wrapper propagates the
+~dev~ output include paths of buildInputs automatically.
+
+** Linking via ld-options, not extra-libraries
+
+~ld-options: -ltorrent-rasterbar -lstdc++~ (Linux) / ~-lc++~ (Darwin)
+avoids cabal2nix system-library name resolution. Library search paths
+come from buildInputs (nix bintools wrapper), and RPATH entries are
+added automatically, so the docker image needs no extra contents.
+~stdenv.cc.cc.lib~ is added to buildInputs on Linux to guarantee
+libstdc++ is on the link path.
+
+** Struct layout contract
+
+~lt_status_t~ (1632 bytes, alignment 8) is mirrored by the ~Storable~
+instance in FFI.hs. Field sizes are chosen so there is no internal
+padding (48+512+1024 = 1584, 8-aligned for the doubles). The C++ side
+~static_assert~s every offset and the total size, so any drift fails
+the build instead of corrupting memory. The struct is read-only from
+Haskell (~poke~ is an explicit error).
+
+** Resource safety
+
+- Session handle lives in a ~ForeignPtr~ with ~lt_session_destroy~ as
+  finalizer (imported as a ~safe~ call — teardown joins threads).
+- ~withClient~ = ~bracket newClient closeClient~; ~closeClient~ runs the
+  finalizer deterministically via ~finalizeForeignPtr~.
+- ~TorrentClient~'s constructor is not exported: no raw ~Ptr~ escapes
+  the Client module.
+- malloc'd C strings/arrays are freed with ~bracket~/~finally~ even on
+  exceptions.
+- No C++ exception crosses the FFI boundary (catch-all in every wrapper
+  function; errors reported via return codes + thread-local
+  ~lt_last_error~).
+
+** Session defaults (VPN-friendly)
+
+DHT on, UPnP/NAT-PMP off (gluetun forwards the port), encryption
+preferred, alert mask = error only, and ~lt_get_torrents~ drains the
+alert queue so it cannot grow unbounded while we poll status.
+
+* Running the proof of concept
+
+#+begin_src sh
+nix build .#default
+./result/bin/fms --torrent-test 'magnet:?xt=urn:btih:<hash>&dn=<name>&tr=<tracker>'
+#+end_src
+
+Optional env: ~FMS_TORRENT_DOWNLOAD_DIR~ (default: ~FMS_DOWNLOAD_DIR~ or
+~./downloads~), ~FMS_TORRENT_LISTEN_PORT~ (default 44668). The flag
+short-circuits the server: creates a session, adds the magnet, polls
+~listTorrents~ every 2s for 30s printing name/state/progress/rates/peers,
+then exits (session destroyed via bracket).
+
+Success: state moves Queued -> Downloading, progress climbs, peers > 0.
+Behind gluetun, run inside the VPN network namespace/container so the
+listen port and outbound traffic go through the tunnel.
+
+* Known limitations (later phases)
+
+- No resume-data saving yet: a restarted session re-checks existing data
+  (phase 2).
+- Listen failures are not surfaced (libtorrent posts an alert; we only
+  poll status). If the port is taken, expect 0 incoming peers.
+- v2-only torrents report the truncated v2 info-hash (~info_hash()~
+  semantics); full ~info_hashes()~ support can come with phase 2.
+- ~addTorrentFile~ / ~.torrent~ upload not implemented yet (phase 2).
+- The Janitor/Requests/Torrents modules still use Deluge — untouched in
+  phase 1 by design.
+
+* Build verification notes
+
+Written in a sandbox without GHC/nix; the remote build is the first
+compile. Everything above was verified against the exact pinned sources
+(nixpkgs rev d5cc6833, libtorrent v2.0.15 headers, Cabal/GHC toolchain
+behavior). If the build fails, likely suspects in order:
+
+1. C++ compiler detection (cabal ~gppProgram~) — should resolve via GHC
+   settings or PATH (stdenv provides g++).
+2. Include paths — should come from buildInputs propagation; if not,
+   add ~NIX_CFLAGS_COMPILE~ with ~-I${libtorrent.dev}/include~
+   ~-I${boost.dev}/include~ in the flake override.
+3. ~-ltorrent-rasterbar~ at link time — check ~NIX_LDFLAGS~ contains the
+   ~out/lib~ dir; fallback is ~ld-options~ with an explicit ~-L~.

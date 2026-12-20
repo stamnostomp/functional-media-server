@@ -5394,16 +5394,20 @@ main = do
     (Just (Aeson.String "Shrek.2001.1080p.BluRay.x265-LAMA"))
 
   -- milestone 38: only mark Imported when the deluge torrent is complete
-  -- m111: importComplete now takes a statusQueryOk Bool first — fail-closed
-  -- when the deluge status query failed
+  -- m111: importComplete takes a statusQueryOk Bool first
+  -- m112: fail-closed — no matching torrent always returns False
   check "m38 importComplete: matched Seeding 100 -> True"
     (importComplete True sts37 "Other Movie" Nothing) True
   check "m38 importComplete: matched Downloading 42.5 -> False"
     (importComplete True sts37 "Shrek 2001" (Just "Shrek 2001 1080p BluRay x265-LAMA")) False
   check "m38 importComplete: progress 99.95 (not Seeding) -> True"
     (importComplete True [("X Movie", "Downloading", 99.95, 0)] "X Movie" Nothing) True
-  check "m38 importComplete: no matching torrent, query OK -> True (fallback file mode)"
-    (importComplete True sts37 "Nope" Nothing) True
+  -- m112: fail-closed — no matching torrent ALWAYS returns False, even
+  -- when the status query succeeded. A matching file on disk is not
+  -- sufficient evidence of completion (Deluge creates files immediately
+  -- and fills them progressively).
+  check "m112 importComplete: no matching torrent, query OK -> False (fail-closed)"
+    (importComplete True sts37 "Nope" Nothing) False
   check "m111 importComplete: empty statuses, query FAILED -> False (fail-closed)"
     (importComplete False [] "Shrek 2001" Nothing) False
   check "m111 importComplete: no match, query FAILED -> False (fail-closed)"

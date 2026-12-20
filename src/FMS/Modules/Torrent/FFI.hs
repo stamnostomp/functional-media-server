@@ -41,7 +41,7 @@ module FMS.Modules.Torrent.FFI
   ) where
 
 import Foreign.C.String (CString, peekCString)
-import Foreign.C.Types (CDouble, CInt)
+import Foreign.C.Types (CDouble(..), CInt(..))
 import Foreign.Ptr (FunPtr, Ptr, castPtr, plusPtr)
 import Foreign.Storable (Storable (..))
 

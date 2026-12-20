@@ -6,9 +6,34 @@
 * Status
 
 Phase 1 (FFI bindings + proof of concept) of
-[[file:libtorrent-integration.org][libtorrent-integration.org]] is implemented.
-This file records what was built, the decisions behind it, and how to run
-the proof of concept.
+[[file:libtorrent-integration.org][libtorrent-integration.org]] is
+*implemented, built, and deployed* (2026-12-19, build round 3).
+
+Verified on the server via ~fms --torrent-test <magnet>~:
+- magnet added, hex info-hash extracted correctly
+- status polling works: name, state, progress, rates, seeds, peers, ETA
+- torrent reported ~Queued~ (expected: test ran outside the VPN, so no
+  peers connected — the in-VPN download/peer verification is still open)
+
+Two build lessons are recorded below (round 1: C type ~(..)~ imports;
+round 2: avoid ~lt::aux::*~). This file records what was built, the
+decisions behind it, and how to run the proof of concept.
+
+* Handoff to wave 2 (phases 2-4)
+
+Ready to build on:
+- ~Torrent.Client~ already exposes ~addMagnet~, ~listTorrents~,
+  ~getTorrent~, ~pauseTorrent~, ~resumeTorrent~, ~removeTorrent~,
+  ~forceReannounce~, ~setRateLimits~, ~setDht~ — phase 2 is mostly
+  wiring these into the modules, plus the gaps below.
+- ~TorrentInfo~ mirrors the Deluge status shape to ease the swap.
+
+Gaps phase 2 must fill:
+- ~addTorrentFile~ (.torrent bytes/path) — not in the C wrapper yet
+- resume-data save/load on session shutdown/startup
+- read gluetun's ~forwarded_port~ file at session init (+ SIGHUP re-read)
+- session settings from env (FMS_TORRENT_* per the spec table)
+- in-VPN verification of the PoC (open phase 1 checkbox)
 
 * What was added
 
@@ -52,7 +77,9 @@ v2.0.15 headers:
   allocating=6, checking_resume_data=7) — not 0..6
 - flag->integer conversions are *explicit* under ~TORRENT_ABI_VERSION >= 2~,
   hence ~static_cast<int>(lt::alert_category::error)~
-- ~span~ lives in ~libtorrent::aux~, hence ~lt::aux::span<char const>~
+- info-hash hex encoding is done manually from ~sha1_hash::data()~
+  (the ~lt::aux::to_hex~/~span~ route failed to compile; see round 2
+  notes below)
 
 ** boost in buildInputs
 
@@ -157,3 +184,20 @@ because its data constructor is not in scope"). Fixed in commit f1bd9d0:
 ~CDouble(..)~, ~CChar(..)~, ~CUInt(..)~, etc. Modules that only use C
 types in signatures/literals (no foreign imports) can import them
 without ~(..)~.
+
+** Round 2 fix: avoid lt::aux::* internal APIs
+
+~lt::aux::to_hex(lt::aux::span<char const>(...))~ failed to compile
+("expected primary-expression before char"). Fixed in commit 3d966b5 by
+encoding the 20 info-hash bytes to lowercase hex manually
+(~info_hash_hex~ in ~cbits/lt_wrapper.cpp~); the now-unused
+~hex.hpp~/~span.hpp~ includes were dropped afterwards.
+
+*Rule for all future wrapper work (waves 2-4):* avoid ~lt::aux::*~ and
+other libtorrent-internal APIs — they change between versions. Stick to
+the documented public API (~session~, ~session_handle~, ~torrent_handle~,
+~torrent_status~, ~settings_pack~, ~add_torrent_params~,
+~parse_magnet_uri~) and plain C++/std for trivial tasks like hex
+encoding. Also note: flag->integer conversions are explicit under
+~TORRENT_ABI_VERSION >= 2~ (use ~static_cast~), and
+~torrent_status::state_t~ values are 1..7.

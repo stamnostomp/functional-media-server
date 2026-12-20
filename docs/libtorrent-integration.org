@@ -232,12 +232,15 @@ changes from "HTTP to Deluge" to "FFI to libtorrent":
 
 ** Phase 1: FFI bindings + proof of concept (week 1)
 
-- [ ] Add ~libtorrent-rasterbar~ to the nix flake (buildInputs)
-- [ ] Create ~FMS.Modules.Torrent.FFI~ with basic session create/destroy
-- [ ] Create ~FMS.Modules.Torrent.Client~ with ~withClient~ bracket
-- [ ] Proof: add a magnet, list torrents, print status — via a CLI flag
+- [X] Add ~libtorrent-rasterbar~ to the nix flake (buildInputs)
+- [X] Create ~FMS.Modules.Torrent.FFI~ with basic session create/destroy
+- [X] Create ~FMS.Modules.Torrent.Client~ with ~withClient~ bracket
+- [X] Proof: add a magnet, list torrents, print status — via a CLI flag
       (~fms --torrent-test <magnet>~)
 - [ ] Verify: download starts, progress reports, peers connect through VPN
+      (PoC verified outside VPN: magnet add + status polling work; the
+      in-VPN peer/download check is still open — see
+      [[file:libtorrent-phase1.org][libtorrent-phase1.org]])
 
 ** Phase 2: Core operations (week 2)
 

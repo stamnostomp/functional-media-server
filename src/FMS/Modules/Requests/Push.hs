@@ -30,6 +30,7 @@ module FMS.Modules.Requests.Push
   , delugeAddFileBody
   , pushRequest
   , delugeLoginTest
+  , ensureDaemonConnected
   , parseProxiedPath
   , postJson
   , rpcResult
@@ -267,7 +268,7 @@ postJson manager url mCookie body = do
         req1 = req0 { method = "POST"
                     , requestHeaders = [(hContentType, "application/json")]
                     , requestBody = RequestBodyLBS (Aeson.encode body)
-                    , responseTimeout = responseTimeoutMicro 5000000  -- m89: never stall /Requests on a hung deluge
+                    , responseTimeout = responseTimeoutMicro 15000000  -- m112: 15s -- a deluge daemon can be CPU-bound for a while after a restart; 5s was too short
                     }
         req2 = case mCookie of
           Just c  -> req1 { requestHeaders = (hCookie, TE.encodeUtf8 c) : requestHeaders req1 }
@@ -292,6 +293,40 @@ fetchBytes url = do
       | statusCode (responseStatus resp) == 200 -> pure (Right (LBS.toStrict (responseBody resp)))
       | otherwise -> pure (Left ("fetch returned HTTP " ++ show (statusCode (responseStatus resp))))
 
+-- | m112: MANDATORY daemon connect shared by every login -> connect -> op
+-- flow: web.get_hosts (id 2) -> web.connect (id 3) with the first host id,
+-- then web.connected must report true. After a deluge DAEMON restart the
+-- web session still answers auth.login but web.connect returns an
+-- empty/false response (silent failure), and every core.* call then fails
+-- with "NotAuthorizedError: Auth level too low: 0 < 5" -- so callers must
+-- stop on Left here instead of proceeding to unauthorized core.* calls.
+-- Never throws.
+ensureDaemonConnected :: Manager -> Text -> Maybe Text -> IO (Either String ())
+ensureDaemonConnected manager delugeUrl cookie = do
+  eHosts <- postJson manager delugeUrl cookie (delugeGetHostsBody 2)
+  case eHosts of
+    Left err -> pure (Left ("deluge web.get_hosts failed: " ++ err))
+    Right (hbody, _) ->
+      case getFirstHostId hbody of
+        Nothing -> pure (Left "deluge web.connect failed - daemon not reachable (web.get_hosts returned no hosts)")
+        Just hid -> do
+          eConn <- postJson manager delugeUrl cookie (delugeConnectBody (T.pack hid) 3)
+          case eConn of
+            Left err -> pure (Left ("deluge web.connect failed - daemon not reachable: " ++ err))
+            Right (cbody, _)
+              | not (rpcResultOk (rpcResult cbody)) ->
+                  pure (Left "deluge web.connect failed - daemon not reachable")
+              | otherwise -> do
+                  -- verify the session actually connected -- web.connect can
+                  -- answer ok while the daemon is still unreachable
+                  eConnected <- postJson manager delugeUrl cookie (delugeConnectedBody 30)
+                  case eConnected of
+                    Left err -> pure (Left ("deluge web.connected failed: " ++ err))
+                    Right (cdbody, _) ->
+                      case rpcResult cdbody of
+                        Just (Aeson.Bool True) -> pure (Right ())
+                        _ -> pure (Left "deluge web.connect failed - daemon not reachable (web.connected is false)")
+
 -- | m29: test a Deluge connection the way the push path uses it:
 -- @auth.login@, then @web.get_hosts@ + @web.connect@ with the first host id
 -- (deluge-web sessions are NOT connected to the daemon after login alone),
@@ -307,22 +342,10 @@ delugeLoginTest delugeUrl delugePassword = do
       Left err -> pure (Left err)
       Right (body, cookie) ->
         case rpcResult body of
-          Just res | rpcResultOk (Just res) -> do
-            eHosts <- postJson manager delugeUrl cookie (delugeGetHostsBody 2)
-            case eHosts of
-              Left err -> pure (Left err)
-              Right (hbody, _) ->
-                case getFirstHostId hbody of
-                  Nothing -> pure (Left "deluge web.get_hosts returned no hosts")
-                  Just hid -> do
-                    _ <- postJson manager delugeUrl cookie (delugeConnectBody (T.pack hid) 3)
-                    eConn <- postJson manager delugeUrl cookie (delugeConnectedBody 4)
-                    case eConn of
-                      Left err -> pure (Left err)
-                      Right (cbody, _) ->
-                        case rpcResult cbody of
-                          Just (Aeson.Bool True) -> pure (Right ())
-                          _ -> pure (Left "deluge web.connected is false after web.connect")
+          Just res | rpcResultOk (Just res) ->
+            -- m112: web.connect is MANDATORY (verifies web.connected too) --
+            -- fail fast when the daemon is not reachable
+            ensureDaemonConnected manager delugeUrl cookie
           _ -> pure (Left "deluge auth.login failed")
   case eres of
     Left (e :: SomeException) -> pure (Left ("http failed: " ++ show e))
@@ -385,71 +408,67 @@ pushRequest delugeUrl delugePassword downloadDir mMagnet mDownloadUrl title trac
         Right (body, cookie) ->
           case rpcResult body of
             Just res | rpcResultOk (Just res) -> do
-              -- m29: after auth.login a deluge-web session is NOT connected
-              -- to the daemon (web.connected = false), so core.* would
-              -- answer "Unknown method". Connect to the first web.get_hosts
-              -- host first; if that fails, still attempt the add as before.
-              _ <- tryConnect manager cookie  -- best-effort: ignore the result
-              -- m80: re-assert uTP + unlimited queue before adding
-              -- (best-effort; id 6 is free after login/hosts/connect/add)
-              _ <- postJson manager delugeUrl cookie (delugeSetConfigBody 6)
-              case mMagnet of
-                Just mag -> do
-                  er <- postJson manager delugeUrl cookie (delugeAddMagnetBody mag downloadDir trackers 4)
-                  -- m79: add_torrent_magnet returns the info hash; some
-                  -- deluge builds ignore the add_trackers option, so attach
-                  -- the announce list explicitly afterwards (best-effort)
-                  case er of
-                    Right (body, _)
-                      | rpcResultOk (rpcResult body)
-                      , not (null trackers)
-                      , Just (Aeson.String tid) <- rpcResult body -> do
-                          _ <- postJson manager delugeUrl cookie (delugeSetTrackersBody tid trackers 5)
-                          pure (Right ())
-                    _ ->
-                      -- m111: magnet add failed — when a .torrent download
-                      -- URL is also available, try add_torrent_file before
-                      -- giving up (some indexers' magnets are dead but the
-                      -- .torrent is fine)
-                      case (rpcOk er, mDownloadUrl) of
-                        (Right (), _) -> pure (Right ())
-                        (Left magnetErr, Just u) -> do
-                          ef <- fetchSource u
-                          case ef of
-                            Left _ -> pure (Left magnetErr)
-                            Right bytes -> do
-                              er2 <- postJson manager delugeUrl cookie
-                                (delugeAddFileBody (T.pack (slug <.> "torrent")) (base64Encode bytes) downloadDir trackers 4)
-                              case rpcOk er2 of
-                                Right () -> pure (Right ())
-                                Left _   -> pure (Left magnetErr)
-                        (Left magnetErr, Nothing) -> pure (Left magnetErr)
-                Nothing -> case mDownloadUrl of
-                  Just u -> do
-                    ef <- fetchSource u
-                    case ef of
-                      Left err -> pure (Left err)
-                      Right bytes -> do
-                        er <- postJson manager delugeUrl cookie
-                          (delugeAddFileBody (T.pack (slug <.> "torrent")) (base64Encode bytes) downloadDir trackers 4)
-                        pure (rpcOk er)
-                  Nothing -> pure (Left "no magnet")
+              -- m112: web.connect is MANDATORY -- after a deluge daemon
+              -- restart the web session is NOT connected (web.connect
+              -- answers empty/false) and every core.* call then fails with
+              -- "NotAuthorizedError: Auth level too low: 0 < 5", so fail
+              -- fast here instead of proceeding to unauthorized core.* calls.
+              connected <- tryConnect manager cookie
+              if not connected
+                then pure (Left "deluge web.connect failed - daemon not reachable")
+                else do
+                  -- m80: re-assert uTP + unlimited queue before adding
+                  -- (best-effort; id 6 is free after login/hosts/connect/add)
+                  _ <- postJson manager delugeUrl cookie (delugeSetConfigBody 6)
+                  case mMagnet of
+                    Just mag -> do
+                      er <- postJson manager delugeUrl cookie (delugeAddMagnetBody mag downloadDir trackers 4)
+                      -- m79: add_torrent_magnet returns the info hash; some
+                      -- deluge builds ignore the add_trackers option, so attach
+                      -- the announce list explicitly afterwards (best-effort)
+                      case er of
+                        Right (body, _)
+                          | rpcResultOk (rpcResult body)
+                          , not (null trackers)
+                          , Just (Aeson.String tid) <- rpcResult body -> do
+                              _ <- postJson manager delugeUrl cookie (delugeSetTrackersBody tid trackers 5)
+                              pure (Right ())
+                        _ ->
+                          -- m111: magnet add failed — when a .torrent download
+                          -- URL is also available, try add_torrent_file before
+                          -- giving up (some indexers' magnets are dead but the
+                          -- .torrent is fine)
+                          case (rpcOk er, mDownloadUrl) of
+                            (Right (), _) -> pure (Right ())
+                            (Left magnetErr, Just u) -> do
+                              ef <- fetchSource u
+                              case ef of
+                                Left _ -> pure (Left magnetErr)
+                                Right bytes -> do
+                                  er2 <- postJson manager delugeUrl cookie
+                                    (delugeAddFileBody (T.pack (slug <.> "torrent")) (base64Encode bytes) downloadDir trackers 4)
+                                  case rpcOk er2 of
+                                    Right () -> pure (Right ())
+                                    Left _   -> pure (Left magnetErr)
+                            (Left magnetErr, Nothing) -> pure (Left magnetErr)
+                    Nothing -> case mDownloadUrl of
+                      Just u -> do
+                        ef <- fetchSource u
+                        case ef of
+                          Left err -> pure (Left err)
+                          Right bytes -> do
+                            er <- postJson manager delugeUrl cookie
+                              (delugeAddFileBody (T.pack (slug <.> "torrent")) (base64Encode bytes) downloadDir trackers 4)
+                            pure (rpcOk er)
+                      Nothing -> pure (Left "no magnet")
             _ -> pure (Left "deluge auth.login failed")
-    -- web.get_hosts (id 2) -> web.connect (id 3) with the first host id;
-    -- returns True when a connect call succeeded, False otherwise. Never
+    -- m112: web.get_hosts (id 2) -> web.connect (id 3) with the first host
+    -- id -> web.connected must report true. Returns True only when the
+    -- daemon is actually reachable and the session connected; False
+    -- otherwise (web.connect fails/empty OR web.connected is false). Never
     -- throws.
-    tryConnect manager cookie = do
-      eHosts <- postJson manager delugeUrl cookie (delugeGetHostsBody 2)
-      case eHosts of
-        Left _ -> pure False
-        Right (hbody, _) ->
-          case getFirstHostId hbody of
-            Nothing -> pure False
-            Just hid -> do
-              eConn <- postJson manager delugeUrl cookie (delugeConnectBody (T.pack hid) 3)
-              case eConn of
-                Left _ -> pure False
-                Right (cbody, _) -> pure (rpcResultOk (rpcResult cbody))
+    tryConnect manager cookie =
+      either (const False) (const True) <$> ensureDaemonConnected manager delugeUrl cookie
     rpcOk (Left err) = Left err
     rpcOk (Right (body, _)) =
       if rpcResultOk (rpcResult body)
@@ -532,10 +551,12 @@ parseTorrentStatuses (Aeson.Object o) =
 parseTorrentStatuses _ = []
 
 -- | m37: query the Deluge web API for live torrent statuses. Same
--- never-throw pattern as 'pushRequest': auth.login (id 1), best-effort
--- web.get_hosts (id 2) + web.connect (id 3), then core.get_torrents_status
--- (id 4). Returns @(name, state, progress, download_payload_rate)@ per
--- torrent; Left err on any failure.
+-- never-throw pattern as 'pushRequest': auth.login (id 1), MANDATORY
+-- web.get_hosts (id 2) + web.connect (id 3) + web.connected verification
+-- (m112: without a connected session every core.* call fails with
+-- "NotAuthorizedError: Auth level too low: 0 < 5"), then
+-- core.get_torrents_status (id 4). Returns @(name, state, progress,
+-- download_payload_rate)@ per torrent; Left err on any failure.
 delugeTorrentStatuses :: Text -> Text -> IO (Either String [(Text, Text, Double, Double)])
 delugeTorrentStatuses delugeUrl delugePassword = do
   eres <- try $ do
@@ -547,24 +568,22 @@ delugeTorrentStatuses delugeUrl delugePassword = do
       Right (body, cookie) ->
         case rpcResult body of
           Just res | rpcResultOk (Just res) -> do
-            eHosts <- postJson manager delugeUrl cookie (delugeGetHostsBody 2)
-            case eHosts of
-              Left _ -> pure ()   -- best-effort connect: proceed anyway
-              Right (hbody, _) ->
-                case getFirstHostId hbody of
-                  Nothing -> pure ()
-                  Just hid -> do
-                    _ <- postJson manager delugeUrl cookie (delugeConnectBody (T.pack hid) 3)
-                    -- m80: re-assert uTP + unlimited queue (best-effort)
-                    _ <- postJson manager delugeUrl cookie (delugeSetConfigBody 5)
-                    pure ()
-            eSt <- postJson manager delugeUrl cookie (delugeTorrentsStatusBody 4)
-            case eSt of
+            -- m112: web.connect is MANDATORY -- fail fast when the daemon
+            -- is not reachable instead of proceeding to core.* calls that
+            -- would fail with "NotAuthorizedError: Auth level too low: 0 < 5"
+            eConn <- ensureDaemonConnected manager delugeUrl cookie
+            case eConn of
               Left err -> pure (Left err)
-              Right (sbody, _) ->
-                case rpcResult sbody of
-                  Just v -> pure (Right (parseTorrentStatuses v))
-                  Nothing -> pure (Left "deluge get_torrents_status returned no result")
+              Right () -> do
+                -- m80: re-assert uTP + unlimited queue (best-effort)
+                _ <- postJson manager delugeUrl cookie (delugeSetConfigBody 5)
+                eSt <- postJson manager delugeUrl cookie (delugeTorrentsStatusBody 4)
+                case eSt of
+                  Left err -> pure (Left err)
+                  Right (sbody, _) ->
+                    case rpcResult sbody of
+                      Just v -> pure (Right (parseTorrentStatuses v))
+                      Nothing -> pure (Left "deluge get_torrents_status returned no result")
           _ -> pure (Left "deluge auth.login failed")
   case eres of
     Left (e :: SomeException) -> pure (Left ("http failed: " ++ show e))
@@ -680,23 +699,20 @@ delugeTorrentStatusesRich delugeUrl delugePassword = do
       Right (body, cookie) ->
         case rpcResult body of
           Just res | rpcResultOk (Just res) -> do
-            eHosts <- postJson manager delugeUrl cookie (delugeGetHostsBody 2)
-            case eHosts of
-              Left _ -> pure ()
-              Right (hbody, _) ->
-                case getFirstHostId hbody of
-                  Nothing -> pure ()
-                  Just hid -> do
-                    _ <- postJson manager delugeUrl cookie (delugeConnectBody (T.pack hid) 3)
-                    _ <- postJson manager delugeUrl cookie (delugeSetConfigBody 5)
-                    pure ()
-            eSt <- postJson manager delugeUrl cookie (delugeTorrentsStatusRichBody 4)
-            case eSt of
+            -- m112: web.connect is MANDATORY (same pattern as
+            -- 'delugeTorrentStatuses') -- fail fast on Left
+            eConn <- ensureDaemonConnected manager delugeUrl cookie
+            case eConn of
               Left err -> pure (Left err)
-              Right (sbody, _) ->
-                case rpcResult sbody of
-                  Just v -> pure (Right (parseTorrentStatusesRich v))
-                  Nothing -> pure (Left "deluge get_torrents_status returned no result")
+              Right () -> do
+                _ <- postJson manager delugeUrl cookie (delugeSetConfigBody 5)
+                eSt <- postJson manager delugeUrl cookie (delugeTorrentsStatusRichBody 4)
+                case eSt of
+                  Left err -> pure (Left err)
+                  Right (sbody, _) ->
+                    case rpcResult sbody of
+                      Just v -> pure (Right (parseTorrentStatusesRich v))
+                      Nothing -> pure (Left "deluge get_torrents_status returned no result")
           _ -> pure (Left "deluge auth.login failed")
   case eres of
     Left (e :: SomeException) -> pure (Left ("http failed: " ++ show e))
@@ -742,22 +758,19 @@ delugeForceReannounce delugeUrl delugePassword hash = do
       Right (body, cookie) ->
         case rpcResult body of
           Just res | rpcResultOk (Just res) -> do
-            eHosts <- postJson manager delugeUrl cookie (delugeGetHostsBody 2)
-            case eHosts of
-              Left _ -> pure ()
-              Right (hbody, _) ->
-                case getFirstHostId hbody of
-                  Nothing -> pure ()
-                  Just hid -> do
-                    _ <- postJson manager delugeUrl cookie (delugeConnectBody (T.pack hid) 3)
-                    _ <- postJson manager delugeUrl cookie (delugeSetConfigBody 4)
-                    pure ()
-            -- m111: check the RPC result — fail loudly when force_reannounce
-            -- fails instead of unconditionally returning Right ()
-            eRA <- postJson manager delugeUrl cookie (delugeForceReannounceBody 5 hash)
-            case eRA of
+            -- m112: web.connect is MANDATORY -- fail fast on Left instead
+            -- of proceeding to unauthorized core.* calls
+            eConn <- ensureDaemonConnected manager delugeUrl cookie
+            case eConn of
               Left err -> pure (Left err)
-              Right (rbody, _) -> pure (rpcVoidOk rbody)
+              Right () -> do
+                _ <- postJson manager delugeUrl cookie (delugeSetConfigBody 4)
+                -- m111: check the RPC result — fail loudly when force_reannounce
+                -- fails instead of unconditionally returning Right ()
+                eRA <- postJson manager delugeUrl cookie (delugeForceReannounceBody 5 hash)
+                case eRA of
+                  Left err -> pure (Left err)
+                  Right (rbody, _) -> pure (rpcVoidOk rbody)
           _ -> pure (Left "deluge auth.login failed")
   case eres of
     Left (e :: SomeException) -> pure (Left ("http failed: " ++ show e))
@@ -785,45 +798,42 @@ delugeReaddTorrent delugeUrl delugePassword downloadDir magnet hash trackers = d
       Right (body, cookie) ->
         case rpcResult body of
           Just res | rpcResultOk (Just res) -> do
-            eHosts <- postJson manager delugeUrl cookie (delugeGetHostsBody 2)
-            case eHosts of
-              Left _ -> pure ()
-              Right (hbody, _) ->
-                case getFirstHostId hbody of
-                  Nothing -> pure ()
-                  Just hid -> do
-                    _ <- postJson manager delugeUrl cookie (delugeConnectBody (T.pack hid) 3)
-                    _ <- postJson manager delugeUrl cookie (delugeSetConfigBody 4)
-                    pure ()
-            -- m111: check each critical RPC call — fail loudly on error
-            -- instead of unconditionally returning Right ()
-            eRemove <- postJson manager delugeUrl cookie
-                   (object [ "method" .= ("core.remove_torrent" :: Text)
-                           , "params" .= [Aeson.toJSON hash, Aeson.toJSON False]
-                           , "id" .= (5 :: Int) ])
-            case eRemove of
-              Left err -> pure (Left ("remove_torrent: " ++ err))
-              Right (rbody, _) ->
-                case rpcVoidOk rbody of
+            -- m112: web.connect is MANDATORY -- fail fast on Left instead
+            -- of proceeding to unauthorized core.* calls
+            eConn <- ensureDaemonConnected manager delugeUrl cookie
+            case eConn of
+              Left err -> pure (Left err)
+              Right () -> do
+                _ <- postJson manager delugeUrl cookie (delugeSetConfigBody 4)
+                -- m111: check each critical RPC call — fail loudly on error
+                -- instead of unconditionally returning Right ()
+                eRemove <- postJson manager delugeUrl cookie
+                       (object [ "method" .= ("core.remove_torrent" :: Text)
+                               , "params" .= [Aeson.toJSON hash, Aeson.toJSON False]
+                               , "id" .= (5 :: Int) ])
+                case eRemove of
                   Left err -> pure (Left ("remove_torrent: " ++ err))
-                  Right () -> do
-                    eAdd <- postJson manager delugeUrl cookie (delugeAddMagnetBody magnet downloadDir trackers 6)
-                    case eAdd of
-                      Left err -> pure (Left ("add_torrent_magnet: " ++ err))
-                      Right (abody, _) ->
-                        if rpcResultOk (rpcResult abody)
-                          then do
-                            -- best-effort: set_trackers, force_reannounce, resume
-                            _ <- postJson manager delugeUrl cookie (delugeSetTrackersBody hash trackers 7)
-                            _ <- postJson manager delugeUrl cookie (delugeForceReannounceBody 8 hash)
-                            eResume <- postJson manager delugeUrl cookie
-                                   (object [ "method" .= ("core.resume_torrent" :: Text)
-                                           , "params" .= [[hash]]
-                                           , "id" .= (9 :: Int) ])
-                            case eResume of
-                              Left err -> pure (Left ("resume_torrent: " ++ err))
-                              Right (rbody2, _) -> pure (rpcVoidOk rbody2)
-                          else pure (Left "add_torrent_magnet: deluge rpc returned no result")
+                  Right (rbody, _) ->
+                    case rpcVoidOk rbody of
+                      Left err -> pure (Left ("remove_torrent: " ++ err))
+                      Right () -> do
+                        eAdd <- postJson manager delugeUrl cookie (delugeAddMagnetBody magnet downloadDir trackers 6)
+                        case eAdd of
+                          Left err -> pure (Left ("add_torrent_magnet: " ++ err))
+                          Right (abody, _) ->
+                            if rpcResultOk (rpcResult abody)
+                              then do
+                                -- best-effort: set_trackers, force_reannounce, resume
+                                _ <- postJson manager delugeUrl cookie (delugeSetTrackersBody hash trackers 7)
+                                _ <- postJson manager delugeUrl cookie (delugeForceReannounceBody 8 hash)
+                                eResume <- postJson manager delugeUrl cookie
+                                       (object [ "method" .= ("core.resume_torrent" :: Text)
+                                               , "params" .= [[hash]]
+                                               , "id" .= (9 :: Int) ])
+                                case eResume of
+                                  Left err -> pure (Left ("resume_torrent: " ++ err))
+                                  Right (rbody2, _) -> pure (rpcVoidOk rbody2)
+                              else pure (Left "add_torrent_magnet: deluge rpc returned no result")
           _ -> pure (Left "deluge auth.login failed")
   case eres of
     Left (e :: SomeException) -> pure (Left ("http failed: " ++ show e))

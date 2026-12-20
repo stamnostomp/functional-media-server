@@ -405,8 +405,8 @@ m29MockTests = do
     pure (Just (m29ok res))
   logATxt <- do e <- doesFileExist logA; if e then readFile logA else pure ""
   let logAMethods = map logMethod (lines logATxt)
-  check "m29 push: mock saw auth.login -> web.get_hosts -> web.connect -> core.add_torrent_magnet in order (m80: core.set_config after connect)"
-    logAMethods ["auth.login", "web.get_hosts", "web.connect", "core.set_config", "core.add_torrent_magnet"]
+  check "m29 push: mock saw auth.login -> web.get_hosts -> web.connect -> web.connected -> core.add_torrent_magnet in order (m80: core.set_config after connect; m112: web.connected verified)"
+    logAMethods ["auth.login", "web.get_hosts", "web.connect", "web.connected", "core.set_config", "core.add_torrent_magnet"]
   check "m29 pushRequest succeeds against the connect-requiring mock" [mPush] [Just True]
   check "m29 add_torrent_magnet carried download_location" [ (m29dir </> "dl") `isInfixOf` logATxt ] [True]
   fbA <- doesFileExist (m29dir </> "dl" </> "test-movie.magnet")
@@ -465,6 +465,8 @@ m37MockTests = do
         , "            res = [['host-1', '127.0.0.1', 58846, 'localclient', '']]"
         , "        elif m == 'web.connect':"
         , "            state['connected'] = True; res = True"
+        , "        elif m == 'web.connected':"
+        , "            res = state['connected']"
         , "        elif m == 'core.get_torrents_status':"
         , "            if state['connected']:"
         , "                res = {'t1': {'name': 'Shrek.2001.1080p.BluRay.x265-LAMA', 'state': 'Downloading', 'progress': 42.5, 'download_payload_rate': 1024}, 't2': {'name': 'Other Movie 2020', 'state': 'Seeding', 'progress': 100.0, 'download_payload_rate': 0}}"
@@ -498,8 +500,8 @@ m37MockTests = do
             (Right (sort [ ("Shrek.2001.1080p.BluRay.x265-LAMA", "Downloading", 42.5, 1024.0)
                          , ("Other Movie 2020", "Seeding", 100.0, 0.0) ]))
           logTxt <- readFile logC
-          check "m37 delugeTorrentStatuses: mock saw login -> get_hosts -> connect -> get_torrents_status in order (m80: core.set_config after connect)"
-            (lines logTxt) ["auth.login", "web.get_hosts", "web.connect", "core.set_config", "core.get_torrents_status"]
+          check "m37 delugeTorrentStatuses: mock saw login -> get_hosts -> connect -> web.connected -> get_torrents_status in order (m80: core.set_config after connect; m112: web.connected verified)"
+            (lines logTxt) ["auth.login", "web.get_hosts", "web.connect", "web.connected", "core.set_config", "core.get_torrents_status"]
           resBad <- delugeTorrentStatuses "http://127.0.0.1:8914/json" "wrong"
           check "m37 delugeTorrentStatuses: bad password -> Left"
             (either (const True) (const False) resBad) True)
@@ -5441,6 +5443,8 @@ main = do
             , "            res = [['host-1', '127.0.0.1', 58846, 'localclient', '']]"
             , "        elif m == 'web.connect':"
             , "            state['connected'] = True; res = True"
+            , "        elif m == 'web.connected':"
+            , "            res = state['connected']"
             , "        elif m == 'core.get_torrents_status' and state['connected']:"
             , "            if mode == 'full':"
             , "                res = {'t1': {'name': 'Shrek.2001.1080p.BluRay.x265-LAMA', 'state': 'Seeding', 'progress': 100.0, 'download_payload_rate': 0, 'num_seeds': 5, 'num_peers': 9}}"

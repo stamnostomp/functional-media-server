@@ -1,0 +1,345 @@
+#+TITLE: Native libtorrent Integration — Replacing Deluge
+#+AUTHOR: stamno
+#+DATE: 2026-12-20
+#+STARTUP: overview
+
+* Overview
+
+Replace the Deluge (Python daemon + web UI + JSON-RPC) torrent client with
+native libtorrent-rasterbar FFI bindings in the Haskell backend. This
+eliminates the entire Python/HTTP/JSON-RPC layer that has caused recurring
+instability (web.connect silent failures, auth level errors, 100% CPU wedges,
+container restarts).
+
+** Goal: homogeneous Haskell backend — no external torrent daemon.
+
+* Why
+
+| Problem with Deluge | libtorrent FFI solution |
+|----------------------|------------------------|
+| Python daemon wedges at 100% CPU after restarts | C++ library in-process, no daemon |
+| web.connect returns empty response silently | Direct function calls, no RPC |
+| Auth level too low (0 < 5) errors | No auth layers — direct API |
+| 5 sequential HTTP calls per operation (~25s) | Single in-process call (<1ms) |
+| JSON-RPC session management, cookies, host IDs | Direct C++ object handles |
+| Container restart breaks web UI state | No container, no restart state |
+| Non-clean RPC disconnects every 60s poll | No network at all |
+
+* Architecture
+
+** High-level
+
+#+begin_src
+┌─────────────────────────────────────────────────┐
+│                 fms (Haskell)                    │
+│                                                  │
+│  ┌──────────┐  ┌──────────┐  ┌───────────────┐  │
+│  │ Requests │  │ Torrents │  │  Janitor      │  │
+│  │ Module   │  │ Module   │  │  (stall       │  │
+│  │          │  │          │  │   recovery)   │  │
+│  └────┬─────┘  └────┬─────┘  └───────┬───────┘  │
+│       │              │                 │          │
+│       └──────────────┼─────────────────┘          │
+│                      ▼                            │
+│            ┌──────────────────┐                   │
+│            │  Torrent.Client  │  ← NEW MODULE     │
+│            │  (Haskell API)   │                   │
+│            └────────┬─────────┘                   │
+│                     │ FFI                         │
+│            ┌────────▼─────────┐                   │
+│            │  Torrent.FFI     │  ← NEW MODULE     │
+│            │  (C bindings)    │                   │
+│            └────────┬─────────┘                   │
+└─────────────────────┼─────────────────────────────┘
+                      ▼
+            ┌──────────────────┐
+            │  libtorrent      │
+            │  -rasterbar      │
+            │  (C++ shared     │
+            │   library)       │
+            └──────────────────┘
+#+end_src
+
+** New modules
+
+*** FMS.Modules.Torrent.FFI (low-level C bindings)
+
+Direct FFI imports from libtorrent-rasterbar's C API (or a thin C wrapper
+around the C++ API). Functions:
+
+#+begin_src haskell
+-- Session lifecycle
+lt_create_session    :: Ptr Settings -> IO (Ptr Session)
+lt_destroy_session   :: Ptr Session -> IO ()
+
+-- Torrent operations
+lt_add_magnet        :: Ptr Session -> CString -> CString -> IO CString  -- returns info hash
+lt_add_torrent_file  :: Ptr Session -> CString -> CString -> CInt -> IO CString
+lt_remove_torrent    :: Ptr Session -> CString -> CInt -> IO CInt        -- 0=keep data, 1=delete
+lt_pause_torrent     :: Ptr Session -> CString -> IO ()
+lt_resume_torrent    :: Ptr Session -> CString -> IO ()
+lt_force_reannounce  :: Ptr Session -> CString -> IO ()
+
+-- Status queries
+lt_get_torrents      :: Ptr Session -> IO (Ptr TorrentStatusArray)
+lt_torrent_status    :: Ptr Session -> CString -> IO (Ptr TorrentStatus)
+
+-- Status field accessors
+lt_status_name       :: Ptr TorrentStatus -> IO CString
+lt_status_state      :: Ptr TorrentStatus -> IO CInt
+lt_status_progress   :: Ptr TorrentStatus -> IO CDouble
+lt_status_download_rate :: Ptr TorrentStatus -> IO CInt
+lt_status_upload_rate   :: Ptr TorrentStatus -> IO CInt
+lt_status_num_seeds  :: Ptr TorrentStatus -> IO CInt
+lt_status_num_peers  :: Ptr TorrentStatus -> IO CInt
+lt_status_total_done :: Ptr TorrentStatus -> IO CDouble
+lt_status_total_size :: Ptr TorrentStatus -> IO CDouble
+lt_status_save_path  :: Ptr TorrentStatus -> IO CString
+lt_status_info_hash  :: Ptr TorrentStatus -> IO CString
+
+-- Settings
+lt_set_upload_rate_limit   :: Ptr Session -> CInt -> IO ()
+lt_set_download_rate_limit :: Ptr Session -> CInt -> IO ()
+lt_set_listen_port         :: Ptr Session -> CInt -> CInt -> IO ()
+#+end_src
+
+*** FMS.Modules.Torrent.Client (high-level Haskell API)
+
+Safe Haskell wrapper around the FFI layer. This is the module that the
+Requests, Torrents, and Janitor modules call. It replaces the current
+~FMS.Modules.Torrents.Client~ (which talks HTTP to Deluge) and the Deluge
+parts of ~FMS.Modules.Requests.Push~.
+
+#+begin_src haskell
+module FMS.Modules.Torrent.Client
+  ( TorrentClient
+  , TorrentInfo(..)
+  , TorrentState(..)
+  , withClient
+  , addMagnet
+  , addTorrentFile
+  , removeTorrent
+  , pauseTorrent
+  , resumeTorrent
+  , forceReannounce
+  , listTorrents
+  , getTorrent
+  , setConfig
+  ) where
+
+data TorrentClient = TorrentClient { tcSession :: Ptr Session, ... }
+
+data TorrentInfo = TorrentInfo
+  { tiInfoHash   :: Text
+  , tiName       :: Text
+  , tiState      :: TorrentState
+  , tiProgress   :: Double        -- 0-100
+  , tiDownRate   :: Int           -- bytes/sec
+  , tiUpRate     :: Int           -- bytes/sec
+  , tiSeeds      :: Int
+  , tiPeers      :: Int
+  , tiTotalDone  :: Double        -- bytes
+  , tiTotalSize  :: Double        -- bytes
+  , tiSavePath   :: FilePath
+  , tiEta        :: Int           -- seconds
+  } deriving (Eq, Show)
+
+data TorrentState
+  = Queued | Checking | Downloading | Finished | Seeding
+  | Allocating | CheckingResumeData
+  deriving (Eq, Show)
+
+-- All operations are pure Haskell — no HTTP, no JSON, no auth.
+-- Errors are returned as Either TorrentError a.
+#+end_src
+
+** Configuration
+
+New env vars (replacing FMS_DELUGE_URL, FMS_DELUGE_PASSWORD):
+
+| Env var | Default | Description |
+|---------|---------|-------------|
+| ~FMS_TORRENT_ENABLED~ | ~true~ | Enable the native torrent client |
+| ~FMS_TORRENT_DOWNLOAD_DIR~ | ~/media/downloads~ | Download directory |
+| ~FMS_TORRENT_LISTEN_PORT~ | ~44668~ | BitTorrent listen port (VPN forwarded) |
+| ~FMS_TORRENT_MAX_DOWNLOAD_KB~ | ~-1~ | Download rate limit KB/s (-1 = unlimited) |
+| ~FMS_TORRENT_MAX_UPLOAD_KB~ | ~-1~ | Upload rate limit KB/s (-1 = unlimited) |
+| ~FMS_TORRENT_MAX_ACTIVE~ | ~-1~ | Max active torrents (-1 = unlimited) |
+| ~FMS_TORRENT_DHT~ | ~true~ | Enable DHT |
+| ~FMS_TORRENT_UPNP~ | ~false~ | Enable UPnP (false behind VPN) |
+| ~FMS_TORRENT_NATPMP~ | ~false~ | Enable NAT-PMP (false behind gluetun) |
+| ~FMS_TORRENT_ENCRYPTION~ | ~true~ | Enable protocol encryption |
+
+The listen port is read from gluetun's ~=./var/gluetun/forwarded_port~ file
+(same as the current deluge-port-sync.sh systemd timer does), so the VPN
+port-forwarding integration is preserved.
+
+* API endpoints (changes to existing routes)
+
+The existing HTTP API routes stay the same — only the implementation
+changes from "HTTP to Deluge" to "FFI to libtorrent":
+
+| Route | Current (Deluge) | New (libtorrent) |
+|-------|-----------------|------------------|
+| ~GET /Torrents~ | HTTP GET deluge :8112 | ~listTorrents~ FFI call |
+| ~POST /Torrents/Magnet~ | HTTP POST deluge | ~addMagnet~ FFI call |
+| ~POST /Torrents/Url~ | HTTP fetch + POST deluge | ~addTorrentFile~ FFI call |
+| ~POST /Torrents/:id/Pause~ | HTTP POST deluge | ~pauseTorrent~ FFI call |
+| ~POST /Torrents/:id/Resume~ | HTTP POST deluge | ~resumeTorrent~ FFI call |
+| ~POST /Torrents/:id/Reannounce~ | HTTP POST deluge | ~forceReannounce~ FFI call |
+| ~DELETE /Torrents/:id~ | HTTP POST deluge | ~removeTorrent~ FFI call |
+| ~GET /Torrents/Status~ | HTTP POST deluge | Session stats FFI call |
+| ~POST /Requests~ (push) | HTTP POST deluge | ~addMagnet~ FFI call |
+| ~GET /Requests~ (progress) | HTTP POST deluge | ~listTorrents~ FFI call |
+| Janitor (60s poll) | HTTP POST deluge | ~listTorrents~ FFI call |
+
+* What gets deleted
+
+- ~FMS.Modules.Requests.Push~ — entire Deluge JSON-RPC client (~850 lines)
+  - ~postJson~, ~delugeLoginBody~, ~delugeGetHostsBody~, ~delugeConnectBody~
+  - ~delugeAddMagnetBody~, ~delugeAddFileBody~, ~delugeSetTrackersBody~
+  - ~delugeTorrentStatuses~, ~delugeTorrentStatusesRich~
+  - ~delugeForceReannounce~, ~delugeReaddTorrent~, ~delugeLoginTest~
+  - ~tryConnect~, ~ensureDaemonConnected~, ~rpcResult~, ~rpcResultOk~, ~rpcVoidOk~
+  - ~btihFromMagnet~ (KEEP — pure function, still needed)
+  - ~matchesDownload~, ~matchesTorrentTitle~, ~matchTorrentProgress~ (KEEP — pure)
+  - ~importComplete~, ~slugify~, ~autoApproveSize~ (KEEP — pure)
+  - ~base64Encode~ (KEEP — used elsewhere)
+
+- ~FMS.Modules.Torrents.Client~ — entire Deluge HTTP client (~350 lines)
+
+- ~FMS.Modules.Torrents.Monad~ — Deluge settings management (replaced by
+  libtorrent session config)
+
+- Docker: ~deluge~ service, ~gluetun~ port 8112 mapping (gluetun stays for
+  VPN, but no longer needs to proxy deluge-web)
+
+- ~deluge-port-sync.sh~ systemd timer (replaced by reading forwarded_port
+  directly at session init)
+
+* What stays the same
+
+- All pure functions in Push.hs (title matching, import detection, etc.)
+- The Requests module routes and business logic
+- The Janitor stall-recovery logic (just calls FFI instead of HTTP)
+- The Torrents module routes (just calls FFI instead of HTTP)
+- The Elm frontend (no changes needed — same API shapes)
+- gluetun (VPN container) — still provides VPN + port forwarding
+- The download directory auto-import (markImported)
+- All 6 phases of fixes already deployed
+
+* Implementation phases
+
+** Phase 1: FFI bindings + proof of concept (week 1)
+
+- [ ] Add ~libtorrent-rasterbar~ to the nix flake (buildInputs)
+- [ ] Create ~FMS.Modules.Torrent.FFI~ with basic session create/destroy
+- [ ] Create ~FMS.Modules.Torrent.Client~ with ~withClient~ bracket
+- [ ] Proof: add a magnet, list torrents, print status — via a CLI flag
+      (~fms --torrent-test <magnet>~)
+- [ ] Verify: download starts, progress reports, peers connect through VPN
+
+** Phase 2: Core operations (week 2)
+
+- [ ] ~addMagnet~, ~addTorrentFile~, ~removeTorrent~ (with/without data)
+- [ ] ~pauseTorrent~, ~resumeTorrent~, ~forceReannounce~
+- [ ] ~listTorrents~ with full status fields
+- [ ] ~getTorrent~ by info hash
+- [ ] Session settings: rate limits, listen port, DHT, encryption
+- [ ] Read VPN forwarded port from gluetun's forwarded_port file
+
+** Phase 3: Swap into Requests module (week 2-3)
+
+- [ ] Replace ~pushRequest~ Deluge calls with ~Torrent.Client~ calls
+- [ ] Replace ~fetchTorrentStatuses~ Deluge calls with ~listTorrents~
+- [ ] Replace ~markImported~ status queries
+- [ ] Replace Janitor ~delugeTorrentStatusesRich~ with ~listTorrents~
+- [ ] Replace Janitor ~delugeForceReannounce~ / ~delugeReaddTorrent~
+- [ ] Keep all pure functions (matching, import detection) unchanged
+- [ ] Update ~RequestsSettings~ — remove delugeUrl/delugePassword fields
+
+** Phase 4: Swap into Torrents module (week 3)
+
+- [ ] Replace ~Torrents.Client~ (HTTP) with ~Torrent.Client~ (FFI)
+- [ ] Update all ~Torrents.Routes~ handlers
+- [ ] Update dashboard torrent table data source
+- [ ] Remove ~FMS_DELUGE_URL~, ~FMS_DELUGE_PASSWORD~ env vars
+
+** Phase 5: Cleanup + docker simplification (week 3-4)
+
+- [ ] Remove deluge service from docker-compose.yml
+- [ ] Remove gluetun port 8112 mapping
+- [ ] Remove deluge-port-sync.sh and its systemd timer
+- [ ] Remove ~FMS.Modules.Requests.Push~ Deluge code
+- [ ] Remove ~FMS.Modules.Torrents.Client~ Deluge code
+- [ ] Update deploy.org documentation
+- [ ] Update systemd service file (remove deluge env vars)
+
+** Phase 6: Torrent management UI (week 4+)
+
+- [ ] New Elm page: ~Pages/Torrents.elm~ — torrent list with progress bars,
+      pause/resume/remove buttons, speed graphs
+- [ ] Backend routes: ~GET /Torrents~, ~POST /Torrents/:id/Pause~, etc.
+      (already exist — just need UI)
+- [ ] Real-time updates via WebSocket (socket module already exists)
+- [ ] Add torrent via magnet URL input
+- [ ] Per-torrent detail view: peers, pieces, files, trackers
+
+* Risk mitigation
+
+| Risk | Mitigation |
+|------|-----------|
+| FFI bindings are unsafe | Wrap everything in ~Torrent.Client~ with proper bracket/resource management. No raw Ptrs escape the module. |
+| libtorrent C++ API changes between versions | Pin libtorrent version in nix flake. Use the C API (~libtorrent-c~) if available, else write a thin C wrapper compiled at build time. |
+| Memory leaks from C++ objects | Use ~ForeignPtr~ with finalizers for all C++ handles. ~withClient~ bracket ensures cleanup. |
+| VPN port forwarding breaks | Read forwarded_port file at session init, same as current deluge-port-sync.sh. Add SIGHUP handler to re-read on change. |
+| Crashes take down the whole fms process | libtorrent runs in-process. A segfault kills fms. Mitigation: extensive testing in Phase 1-2 before swapping into production paths. Consider running libtorrent in a separate process initially (fork + IPC) if stability is a concern. |
+| Existing downloads in deluge | Export torrents from deluge before migration. Re-add magnets to libtorrent — it will find existing data via save_path and do a hash check. |
+
+* Success criteria
+
+1. Add a magnet via the UI → download starts within 5 seconds
+2. Progress bar updates in real-time (no 60s poll delay)
+3. Janitor stall recovery works (force reannounce on stalled torrents)
+4. Completed downloads auto-import into the library
+5. No more "Download client unreachable" errors
+6. No more deluge container restarts needed
+7. docker ps shows only gluetun (no deluge container)
+8. fms process uses <200MB RAM (no Python daemon overhead)
+
+* Dependencies
+
+** Nix flake changes
+
+#+begin_src nix
+# Add to buildInputs:
+libtorrent-rasterbar  # C++ library (pinned version)
+# OR
+libtorrent            # if using the C API bindings
+#+end_src
+
+** Cabal changes
+
+#+begin_src cabal
+library
+  build-depends:
+    -- existing deps...
+    , directory
+    , filepath
+  exposed-modules:
+    -- existing modules...
+    , FMS.Modules.Torrent.FFI
+    , FMS.Modules.Torrent.Client
+#+end_src
+
+* Timeline estimate
+
+| Phase | Duration | Deliverable |
+|-------|---------|-------------|
+| 1. FFI + PoC | 3-5 days | Magnet add + status works via CLI |
+| 2. Core ops | 3-5 days | All torrent operations working |
+| 3. Requests swap | 3-5 days | Request→download→import works end-to-end |
+| 4. Torrents swap | 2-3 days | Dashboard torrent table works |
+| 5. Cleanup | 2-3 days | Deluge fully removed |
+| 6. Management UI | 5-7 days | Elm torrents page with live updates |
+| **Total** | **3-4 weeks** | Fully homogeneous Haskell backend |

@@ -48,6 +48,7 @@ import FMS.Modules.Requests.Push
   , delugeGetHostsBody
   , delugeLoginBody
   , delugeSetConfigBody
+  , ensureDaemonConnected
   , getFirstHostId
   , postJson
   , rpcResult
@@ -156,9 +157,13 @@ newMgr :: IO Manager
 newMgr = newManager (tlsManagerSettings
   { managerResponseTimeout = responseTimeoutMicro 10000000 })
 
--- | Login (id 1), then best-effort web.get_hosts (2) + web.connect (3)
--- with the first host id, then best-effort core.set_config. Returns the
--- manager and the session cookie for the ops. Never throws: Either String.
+-- | Login (id 1), then MANDATORY web.get_hosts (2) + web.connect (3) with
+-- the first host id + web.connected verification (m112: after a daemon
+-- restart the web session is not connected and every core.* call fails
+-- with "NotAuthorizedError: Auth level too low: 0 < 5" -- fail fast on
+-- Left instead of proceeding to unauthorized core.* calls), then
+-- best-effort core.set_config. Returns the manager and the session cookie
+-- for the ops. Never throws: Either String.
 openSession :: Text -> Text -> IO (Either String (Manager, Maybe Text))
 openSession delugeUrl delugePassword = do
   eres <- try $ do
@@ -169,20 +174,15 @@ openSession delugeUrl delugePassword = do
       Right (body, cookie) ->
         case rpcResult body of
           Just res | rpcResultOk (Just res) -> do
-            -- best-effort connect: proceed even when web.connect fails
-            eHosts <- postJson manager delugeUrl cookie (delugeGetHostsBody 2)
-            case eHosts of
-              Left _ -> pure ()
-              Right (hbody, _) ->
-                case getFirstHostId hbody of
-                  Nothing -> pure ()
-                  Just hid -> do
-                    _ <- postJson manager delugeUrl cookie (delugeConnectBody (T.pack hid) 3)
-                    pure ()
-            -- best-effort: re-assert the client settings FMS needs (id 100
-            -- keeps the real ops on ids 4..n)
-            _ <- postJson manager delugeUrl cookie (delugeSetConfigBody 100)
-            pure (Right (manager, cookie))
+            -- m112: mandatory connect (verifies web.connected too)
+            eConn <- ensureDaemonConnected manager delugeUrl cookie
+            case eConn of
+              Left err -> pure (Left err)
+              Right () -> do
+                -- best-effort: re-assert the client settings FMS needs (id 100
+                -- keeps the real ops on ids 4..n)
+                _ <- postJson manager delugeUrl cookie (delugeSetConfigBody 100)
+                pure (Right (manager, cookie))
           _ -> pure (Left "deluge auth.login failed")
   case eres of
     Left (e :: SomeException) -> pure (Left ("http failed: " ++ show e))

@@ -7,10 +7,20 @@
 
 Phase 2 (core operations) of
 [[file:libtorrent-integration.org][libtorrent-integration.org]] is
-*implemented, awaiting remote build*. Written in a sandbox without
-GHC/nix; every libtorrent API used below was verified against the exact
-pinned v2.0.15 headers (GitHub tag v2.0.15), continuing the phase 1
-build lessons (C types with ~(..)~, no ~lt::aux::*~ internals).
+*implemented, built, and deployed* (2026-12-20, wave-2 build round 6:
+all 133 modules compiled, all tests passing). Written in a sandbox
+without GHC/nix; every libtorrent API used below was verified against
+the exact pinned v2.0.15 headers (GitHub tag v2.0.15), continuing the
+phase 1 build lessons (C types with ~(..)~, no ~lt::aux::*~ internals).
+The phase 2 C++/FFI/Client code compiled without fixes.
+
+Verified live on the server (native client, no Deluge):
+- ~GET /Torrents/Status~ -> ~{"Connected":true,"Ok":true,"Version":"2.0.15"}~
+- ~GET /Torrents~ -> ~{"DownloaderError":null,"Torrents":[],"TotalRecordCount":0}~
+
+Phases 3-4 (Requests/Janitor/Torrents swap to the native client) landed
+in the same wave and are built/deployed too; see the integration doc
+checkboxes. Phase 5 (Deluge container/env cleanup) is next.
 
 * What was added
 
@@ -128,11 +138,37 @@ FMS_TORRENT_FORWARDED_PORT_FILE=./var/gluetun/forwarded_port \
 Expected new output line every 2s:
 ~[torrent-test] session: down N B  up N B  ... dht N nodes / N torrents~.
 
+* Build verification notes (wave 2)
+
+Round 6 = BUILD PASSED (phases 1-4). The phase 2 wrapper/FFI/Client code
+needed no fixes; the wave-2 rounds were in the phase 3-4 swap code:
+
+- Round 4: ~TC.~ prefix missing on record fields in Push.hs — record
+  fields from a *qualified* import (~import qualified ... as TC~) must
+  be written ~TC.tiName~, ~TC.ccDownloadDir~ etc.; bare field names do
+  not resolve (GHC: "Variable not in scope").
+- Round 5: test expectations for "Deluge down" no longer apply — the
+  native client is in-process and always reachable. Tests now disable
+  it with ~FMS_TORRENT_ENABLED=false~ instead of simulating an
+  unreachable daemon.
+
+*Rules for future FFI work (cumulative):*
+1. Import C types with constructors: ~CInt(..)~, ~CDouble(..)~,
+   ~CChar(..)~ (GHC-72317 otherwise).
+2. No ~lt::aux::*~ internals — public API + std only (hex encoding,
+   string manipulation).
+3. Qualified-import record fields need the ~TC.~ prefix.
+4. "Service down" test scenarios are replaced by
+   ~FMS_TORRENT_ENABLED=false~ (the in-process client cannot be
+   unreachable, only disabled).
+
 * Still open (later phases)
 
 - Resume-data save/load on shutdown/startup (phase 1 handoff gap; not
   in the phase 2 mission list — sessions still re-check existing data).
 - SIGHUP handler re-reading forwarded_port (compose the two exported
-  functions; server wiring belongs to phase 3+).
+  functions; server wiring belongs to phase 5+).
 - In-VPN verification of peer connections (open phase 1 checkbox).
-- Requests/Torrents/Janitor swap-over: phases 3-4, untouched here.
+- Phase 5 cleanup: deluge container + 8112 mapping, deluge-port-sync.sh
+  timer, ~FMS_DELUGE_URL~/~FMS_DELUGE_PASSWORD~ env vars (still read in
+  Main.hs/Config.hs/Cli.hs), deploy.org + systemd updates.

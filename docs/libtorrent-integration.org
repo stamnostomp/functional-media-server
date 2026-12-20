@@ -244,29 +244,31 @@ changes from "HTTP to Deluge" to "FFI to libtorrent":
 
 ** Phase 2: Core operations (week 2)
 
-- [ ] ~addMagnet~, ~addTorrentFile~, ~removeTorrent~ (with/without data)
-- [ ] ~pauseTorrent~, ~resumeTorrent~, ~forceReannounce~
-- [ ] ~listTorrents~ with full status fields
-- [ ] ~getTorrent~ by info hash
-- [ ] Session settings: rate limits, listen port, DHT, encryption
-- [ ] Read VPN forwarded port from gluetun's forwarded_port file
+- [X] ~addMagnet~, ~addTorrentFile~, ~removeTorrent~ (with/without data)
+- [X] ~pauseTorrent~, ~resumeTorrent~, ~forceReannounce~
+- [X] ~listTorrents~ with full status fields
+- [X] ~getTorrent~ by info hash
+- [X] Session settings: rate limits, listen port, DHT, encryption
+- [X] Read VPN forwarded port from gluetun's forwarded_port file
 
 ** Phase 3: Swap into Requests module (week 2-3)
 
-- [ ] Replace ~pushRequest~ Deluge calls with ~Torrent.Client~ calls
-- [ ] Replace ~fetchTorrentStatuses~ Deluge calls with ~listTorrents~
-- [ ] Replace ~markImported~ status queries
-- [ ] Replace Janitor ~delugeTorrentStatusesRich~ with ~listTorrents~
-- [ ] Replace Janitor ~delugeForceReannounce~ / ~delugeReaddTorrent~
-- [ ] Keep all pure functions (matching, import detection) unchanged
-- [ ] Update ~RequestsSettings~ — remove delugeUrl/delugePassword fields
+- [X] Replace ~pushRequest~ Deluge calls with ~Torrent.Client~ calls
+- [X] Replace ~fetchTorrentStatuses~ Deluge calls with ~listTorrents~
+- [X] Replace ~markImported~ status queries
+- [X] Replace Janitor ~delugeTorrentStatusesRich~ with ~listTorrents~
+- [X] Replace Janitor ~delugeForceReannounce~ / ~delugeReaddTorrent~
+- [X] Keep all pure functions (matching, import detection) unchanged
+- [X] Update ~RequestsSettings~ — remove delugeUrl/delugePassword fields
 
 ** Phase 4: Swap into Torrents module (week 3)
 
-- [ ] Replace ~Torrents.Client~ (HTTP) with ~Torrent.Client~ (FFI)
-- [ ] Update all ~Torrents.Routes~ handlers
-- [ ] Update dashboard torrent table data source
+- [X] Replace ~Torrents.Client~ (HTTP) with ~Torrent.Client~ (FFI)
+- [X] Update all ~Torrents.Routes~ handlers
+- [X] Update dashboard torrent table data source
 - [ ] Remove ~FMS_DELUGE_URL~, ~FMS_DELUGE_PASSWORD~ env vars
+      (still read in ~app/Main.hs~ / ~FMS.Core.Types.Config~ / ~Cli.hs~
+      usage text — phase 5 cleanup)
 
 ** Phase 5: Cleanup + docker simplification (week 3-4)
 

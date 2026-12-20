@@ -118,12 +118,14 @@ silencedetectArgs path =
 -- | Propose an intro and outro from black + silence intervals.
 --
 -- @proposeSegments duration blackIntervals silenceIntervals@ returns
--- @(intro, outro)@ as @(start, end)@ seconds. The intro is the maximal
--- chain of merged intervals starting at t = 0 (within a 2 s tolerance)
--- and extending until the first gap >= 0.5 s, capped at 300 s. The
--- outro is the mirror image at the end of the media (within 2 s of
--- @duration@), also capped at 300 s. 'Nothing' when there is no
--- qualifying interval.
+-- @(intro, outro)@ as @(start, end)@ seconds.
+--
+-- The intro is the maximal chain of merged intervals starting at least
+-- 10 s into the media (m107: skip studio logos/fade-ins at t=0 which are
+-- not real title sequences) and extending until the first gap >= 0.5 s,
+-- capped at 300 s. Minimum chain duration is 5 s. The outro is the mirror
+-- image at the end of the media (within 2 s of @duration@), also capped
+-- at 300 s. 'Nothing' when there is no qualifying interval.
 proposeSegments
   :: Double                -- ^ total duration in seconds
   -> [(Double, Double)]    -- ^ black intervals
@@ -135,13 +137,16 @@ proposeSegments duration blacks silences
   where
     merged = mergeIntervals (blacks ++ silences)
 
-    -- longest prefix chain starting within 2 s of 0
-    intro = case merged of
-      []           -> Nothing
-      ((s, _) : _) | s <= 2.0 ->
-        let (chainStart, chainEnd) = extendFront merged
-        in Just (chainStart, min chainEnd 300)
-      _ -> Nothing
+    -- m107: intro must start >= 10s in — t=0 chains are studio logos,
+    -- not title sequences. Also require >= 5s chain duration.
+    intro =
+      case filter (\(s, _) -> s >= 10.0) merged of
+        [] -> Nothing
+        filtered@((s, _) : _) ->
+          let (chainStart, chainEnd) = extendFront filtered
+          in if chainEnd - chainStart >= 5.0 && s >= 10.0
+               then Just (chainStart, min chainEnd 300)
+               else Nothing
 
     -- longest suffix chain ending within 2 s of the duration
     outro = case reverse merged of

@@ -258,15 +258,18 @@ introHandler captures req =
             Nothing -> do
               m <- liftIO (detectIntro path (itemType item))
               case m of
-                -- m75/m78: scene-scan results (start = 0) are cached; chapter
+                -- m107: cache scene-scan results (start >= 10); chapter
                 -- markers are cheap to re-probe and stay uncached
-                Just (0, e) -> liftIO (writeIntroCache cacheF (Just e)) >> pure m
+                Just (s, e) | s >= 10 -> liftIO (writeIntroCache cacheF (Just (s, e))) >> pure m
                 _           -> pure m
           pure (jsonResponse (introToJson mIntro))
 
 -- | m78: the intro detection shared by the per-item endpoint and the
 -- dashboard scan-all. Chapter markers first; for Episode items longer
 -- than 5 minutes without a named intro chapter, the scene-change scan.
+-- m107: scene-scan results use (max 10 (end - 90), end) as the range —
+-- the old (0, end) caught studio logos and made the skip button show
+-- from the very first frame.
 detectIntro :: FilePath -> Text -> IO (Maybe (Double, Double))
 detectIntro path itemType = do
   r <- probeChapters path
@@ -275,7 +278,7 @@ detectIntro path itemType = do
     Just pr -> pure (Just pr)
     Nothing
       | T.toLower itemType == "episode" && dur > 300 ->
-          fmap (\e -> (0, e)) <$> probeSceneIntro path
+          fmap (\e -> (max 10 (e - 90), e)) <$> probeSceneIntro path
       | otherwise -> pure Nothing
 
 -- | m78: @POST /items/Intro/Scan@ (admin only) — run intro detection for
@@ -297,7 +300,7 @@ introScanHandler _captures req = do
           else do
             m <- detectIntro (itemPath i) (itemType i)
             case m of
-              Just (0, e) -> do writeIntroCache (cacheF i) (Just e); pure (1, 1, 0)
+              Just (s, e) | s >= 10 -> do writeIntroCache (cacheF i) (Just (s, e)); pure (1, 1, 0)
               Just _      -> pure (1, 1, 0)
               Nothing     -> do writeIntroCache (cacheF i) Nothing; pure (1, 0, 0)
   (sc, fo, ca) <- liftIO (foldM (\(a,b,c) i -> do (x,y,z) <- scanOne i; pure (a+x, b+y, c+z)) (0,0,0) videos) :: AppM (Int, Int, Int)
@@ -376,12 +379,12 @@ readIntroCache f = do
   if not ok then pure Nothing else do
     txt <- TIO.readFile f
     let trimmed = T.strip txt
-    pure (Just (if trimmed == "none" then Nothing else readMaybe (T.unpack trimmed) >>= \d -> Just (0, d)))
+    pure (Just (if trimmed == "none" then Nothing else readMaybe (T.unpack trimmed)))
 
-writeIntroCache :: FilePath -> Maybe Double -> IO ()
+writeIntroCache :: FilePath -> Maybe (Double, Double) -> IO ()
 writeIntroCache f ms = do
   createDirectoryIfMissing True (takeDirectory f)
-  TIO.writeFile f (case ms of Nothing -> T.pack "none"; Just d -> T.pack (show d))
+  TIO.writeFile f (case ms of Nothing -> T.pack "none"; Just pair -> T.pack (show pair))
 
 chaptersHandler :: [(Text, Text)] -> Request -> AppM Response
 chaptersHandler captures req =

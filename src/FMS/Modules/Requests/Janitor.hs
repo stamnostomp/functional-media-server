@@ -5,20 +5,25 @@ module FMS.Modules.Requests.Janitor
   , cooldownElapsed
   ) where
 
--- | m82/m110: requests janitor thread. Every 60s it asks the native
+-- | m82/m110/m113: requests janitor thread. Every 60s it asks the native
 -- libtorrent session for the rich torrent statuses
--- (name/state/progress/rate/seeds/peers/copies) and, for every Downloading
--- request whose live torrent matches but has ~0 progress AND 0 connected
--- seeds/copies, recovers it at most once per 30 minutes per request
--- (m102; was 10). m110: when the stalled torrent STILL EXISTS in the
--- session the janitor calls forceReannounce on it instead of removing +
--- re-adding — TorrentDay's tracker (td.jumbohostpro.eu, passkey in the
--- announce URL) returns the FULL peer list only on the FIRST announce per
--- (passkey, info_hash) per ~1800s window, and the server shares the
--- desktop's passkey, so a re-add that loses the race gets HTTP 200
--- "Announce OK" with an EMPTY peer list and the torrent stalls at 0 real
--- copies. Only when the torrent is MISSING from the session does the
--- janitor fall back to the remove + re-add path.
+-- (name/state/progress/rate/seeds/peers/copies) and:
+--
+-- * m113: imports the media of every Downloading request whose live
+--   torrent reports DONE (>= 99.9% / Seeding) via markImported --
+--   previously that only ran on GET /Requests, so a finished download sat
+--   un-imported until someone opened the Requests page;
+-- * for every Downloading request whose live torrent matches but has ~0
+--   progress AND 0 connected seeds/copies, recovers it at most once per 30
+--   minutes per request (m102; was 10). m110: when the stalled torrent
+--   STILL EXISTS in the session the janitor calls forceReannounce on it
+--   instead of removing + re-adding — TorrentDay's tracker
+--   (td.jumbohostpro.eu, passkey in the announce URL) returns the FULL peer
+--   list only on the FIRST announce per (passkey, info_hash) per ~1800s
+--   window, and the server shares the desktop's passkey, so a re-add that
+--   loses the race gets HTTP 200 "Announce OK" with an EMPTY peer list and
+--   the torrent stalls at 0 real copies. Only when the torrent is MISSING
+--   from the session does the janitor fall back to the remove + re-add path.
 --
 -- Phase 3 (docs/libtorrent-integration.org): the status poll and recovery
 -- actions are in-process FFI calls through the shared TorrentClient — no
@@ -43,10 +48,12 @@ import FMS.Modules.Requests.Monad (MonadRequests (..), getTorrentClient)
 import FMS.Modules.Requests.Push
   ( btihFromMagnet
   , forceReannounce
+  , importComplete
   , readdTorrent
   , torrentStatusesRich
   , matchesTorrentTitle
   )
+import FMS.Modules.Requests.Routes (markImported)
 import FMS.Modules.Requests.Types (Request (..), RequestStatus (..))
 import FMS.Modules.Torrent.Client (TorrentClient)
 
@@ -119,6 +126,17 @@ janitorPass ref = do
           trackers <- currentAnnounceTrackers
           now <- liftIO getCurrentTime
           let downloading = [ r | r <- reqs, reqStatus r == Downloading, isJust (reqMagnet r) ]
+              -- 4-tuple projection for the import-complete check / markImported
+              basic = map (\(n, s, p, r, _, _, _, _) -> (n, s, p, r)) sts
+          -- m113: import the media as soon as the torrent backend reports
+          -- a Downloading request done (>= 99.9% / Seeding). The download-dir
+          -- scan + library rescan only run when something actually completed;
+          -- 'markImported' re-checks every condition fail-closed (matching
+          -- media file present, live torrent complete) before marking
+          -- anything Imported.
+          when (any (\r -> importComplete True basic (reqTitle r) (reqSourceRelease r))
+                    [ r | r <- reqs, reqStatus r == Downloading ]) $
+            markImported True basic reqs
           mapM_ (recoverOne client trackers sts ref now) downloading
 
 -- | One stalled-download recovery attempt for a request.

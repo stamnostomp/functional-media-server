@@ -35,7 +35,7 @@ module FMS.Modules.Metadata.Api.Tmdb
   , tmdbMovieByIdAt
   ) where
 
-import Control.Exception (SomeException, try)
+import Control.Exception (SomeException)
 import qualified Data.Aeson as Aeson
 import Data.Aeson (FromJSON (..), Result (..), Value (..), withObject, (.!=), (.:), (.:?))
 import Data.Aeson.Types (parse)
@@ -56,6 +56,7 @@ import Network.HTTP.Conduit (httpLbs, newManager, parseRequest_)
 import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Network.HTTP.Types (statusCode, urlEncode)
 
+import FMS.Core.Http (withFetchTimeout)
 import FMS.Modules.Metadata.Api.Types (TmdbResult (..), releaseYear)
 import FMS.Modules.Trackers.Torznab (decompressBody)
 
@@ -123,17 +124,22 @@ tmdbSearchMovieAt base apiKey query = do
   eres <- tmdbFetch (tmdbSearchUrlAt base apiKey query)
   pure (parseTmdbResults =<< eres)
 
--- | Shared HTTP GET for the TMDB API: 10s response timeout, 'Left' on
--- transport errors and non-200 statuses (milestone 4m: also used by the
--- TV search).
+-- | Shared HTTP GET for the TMDB API: 10s response timeout plus a
+-- whole-fetch deadline (m114: DNS + connect + response, on a worker
+-- thread — 'managerResponseTimeout' alone does not cover resolve/connect,
+-- which is what hung every call for ~40s during the 2026-12-24 DNS
+-- outage). 'Left' on transport errors, timeout and non-200 statuses
+-- (milestone 4m: also used by the TV search and artwork downloads).
 tmdbFetch :: String -> IO (Either String LBS.ByteString)
 tmdbFetch url = do
   manager <- newManager settings
-  eres <- try (httpLbs (parseRequest_ url) manager)
-  case eres of
-    Left (e :: SomeException) ->
+  mres <- withFetchTimeout tmdbTimeoutMicros (httpLbs (parseRequest_ url) manager)
+  case mres of
+    Nothing ->
+      pure (Left ("tmdb request timed out (DNS/connect/response) for " ++ url))
+    Just (Left (e :: SomeException)) ->
       pure (Left ("tmdb request failed (" ++ show e ++ ") for " ++ url))
-    Right resp
+    Just (Right resp)
       | statusCode (responseStatus resp) /= 200 ->
           pure (Left ("tmdb returned HTTP " ++ show (statusCode (responseStatus resp))
                       ++ " for " ++ url))

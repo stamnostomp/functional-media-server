@@ -6,7 +6,7 @@ module FMS.Modules.Indexers.Routes
   ) where
 
 import Control.Concurrent.Async (mapConcurrently)
-import Control.Exception (SomeException, try)
+import Control.Exception (SomeException)
 import Control.Monad (unless, when)
 import Control.Monad.Except (throwError)
 import Control.Monad.IO.Class (liftIO)
@@ -29,6 +29,7 @@ import Network.HTTP.Types (HeaderName, ResponseHeaders, hCookie, status200, stat
 import Network.Wai (Response, queryString, responseLBS, strictRequestBody)
 import qualified Network.Wai as Wai
 
+import FMS.Core.Http (withFetchTimeout)
 import FMS.Core.Module (Route, Segment (..), delete, get, jsonResponse, post)
 import FMS.Core.Monad (AppError (..), AppM, envConfig)
 import FMS.Core.Query (queryParams)
@@ -392,11 +393,14 @@ fetchUrlBytes extraHeaders micros url = do
     { managerResponseTimeout = responseTimeoutMicro micros })
   let req0 = parseRequest_ url
       req = if null extraHeaders then req0 else req0 { requestHeaders = extraHeaders ++ requestHeaders req0 }
-  eres <- try (httpLbs req manager)
-  case eres of
-    Left (e :: SomeException) ->
+  -- m114: whole-fetch deadline (DNS + connect + response) on a worker thread.
+  mres <- withFetchTimeout micros (httpLbs req manager)
+  case mres of
+    Nothing ->
+      pure (Left ("fetch timed out (DNS/connect/response): " ++ url))
+    Just (Left (e :: SomeException)) ->
       pure (Left ("fetch failed: " ++ show e))
-    Right resp
+    Just (Right resp)
       | statusCode (responseStatus resp) == 200 ->
           -- m67: decode gzip/deflate when the indexer sent it compressed
           pure (Right (LBS.toStrict (decompressBody (responseHeaders resp) (responseBody resp))))

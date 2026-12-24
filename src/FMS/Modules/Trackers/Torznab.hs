@@ -7,7 +7,7 @@ module FMS.Modules.Trackers.Torznab
   ) where
 
 import Control.Applicative ((<|>))
-import Control.Exception (SomeException, try)
+import Control.Exception (SomeException)
 import qualified Codec.Compression.GZip as GZip
 import qualified Codec.Compression.Zlib as Zlib
 import qualified Data.ByteString.Char8 as BSC
@@ -25,6 +25,7 @@ import Text.XML (parseLBS)
 import qualified Text.XML as XML
 import Text.XML.Cursor (Cursor, attribute, child, content, descendant, fromDocument, laxElement)
 
+import FMS.Core.Http (withFetchTimeout)
 import FMS.Modules.Trackers.Types (Release (..))
 
 -- | Response-header timeout for tracker calls: 10s in microseconds.
@@ -132,11 +133,15 @@ fetchUrl extraHeaders micros url = do
   manager <- newManager settings
   let req0 = parseRequest_ url
       req = if null extraHeaders then req0 else req0 { requestHeaders = extraHeaders ++ requestHeaders req0 }
-  eres <- try (httpLbs req manager)
-  case eres of
-    Left (e :: SomeException) ->
+  -- m114: whole-fetch deadline (DNS + connect + response) on a worker
+  -- thread; the response timeout alone does not cover resolve/connect.
+  mres <- withFetchTimeout micros (httpLbs req manager)
+  case mres of
+    Nothing ->
+      pure (Left ("request timed out (DNS/connect/response): " ++ url))
+    Just (Left (e :: SomeException)) ->
       pure (Left ("request failed: " ++ show e))
-    Right resp ->
+    Just (Right resp) ->
       pure (Right (statusCode (responseStatus resp)
                   , decompressBody (responseHeaders resp) (responseBody resp)))
   where

@@ -18,7 +18,14 @@ common shared
                       , ScopedTypeVariables
                       , DerivingStrategies
                       , GeneralizedNewtypeDeriving
-    ghc-options:      -Wall -Wcompat
+    -- m114 (freeze incident 2026-12-24): the server was previously built
+    -- without -threaded (RTS way rts_v). On the non-threaded RTS a blocked
+    -- safe FFI call (e.g. getAddrInfo during a DNS outage) freezes the
+    -- ENTIRE runtime — one OS thread — which is what took the whole site
+    -- down for minutes at a time. -threaded lets safe FFI calls release
+    -- the capability so other requests keep being served; -rtsopts allows
+    -- operators to override capabilities at launch (+RTS -N2 etc.).
+    ghc-options:      -Wall -Wcompat -threaded -rtsopts
 
 library
     import:           shared
@@ -26,6 +33,7 @@ library
     exposed-modules:  FMS
                       FMS.Server
                       FMS.Core.Blurhash
+                      FMS.Core.Http
                       FMS.Core.Memory
                       FMS.Core.SceneDetect
                       FMS.Core.Monad
@@ -238,10 +246,26 @@ test-suite fms-test
 
 executable fms
     import:           shared
+    -- m114: bake -N4 into the binary (server has 8 cores; leaves headroom
+    -- for libtorrent's C++ threads and ffmpeg children). Without this the
+    -- threaded RTS still defaults to a single capability, serialising all
+    -- TLS handshakes/JSON work.
+    ghc-options:      -with-rtsopts=-N4
     hs-source-dirs:   app
     main-is:          Main.hs
     build-depends:    base >=4.14 && <5
                     , text
                     , directory
                     , filepath
+                    , functional-media-server
+
+-- m114: tests for FMS.Core.Http's worker-thread deadline helper. Separate
+-- suite + directory so it does not touch test/Spec.hs.
+test-suite fms-timeout-test
+    import:           shared
+    type:             exitcode-stdio-1.0
+    hs-source-dirs:   test-timeout
+    main-is:          Main.hs
+    build-depends:    base >=4.14 && <5
+                    , time
                     , functional-media-server
